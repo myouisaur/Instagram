@@ -2,7 +2,7 @@
 // @name         [Instagram] Viewed Post Marker
 // @namespace    https://github.com/myouisaur/Instagram
 // @icon         https://www.instagram.com/favicon.ico
-// @version      8.7
+// @version      8.8
 // @description  Manually mark Instagram posts as seen, jump straight to unviewed ones, with silent cross-device synchronization.
 // @author       Xiv
 // @match        *://*.instagram.com/*
@@ -69,6 +69,9 @@
         CHECKMARK_SIZE: '7.5rem',
         CHECKMARK_COLOR: '#4ade80',
         OVERLAY_DIM_OPACITY: 0.50,
+        // Max allowed size/position difference between the seen-overlay and its thumbnail
+        // before a layout-drift warning is logged.
+        GEOMETRY_TOLERANCE_PX: 3,
 
         // --- Post Expansion (Single-Post Permalink Pages Only) ---
         POST_EXPAND_MIN_HEIGHT: '600px',
@@ -1164,10 +1167,9 @@
         },
 
         injectGridUI(linkEl, shortcode) {
-            if (window.getComputedStyle(linkEl).position === 'static') {
-                linkEl.style.position = 'relative';
-            }
-
+            // Deliberately does NOT force position on the link: Instagram's own hover stats are
+            // anchored to the grid cell, and re-anchoring them to the link squeezed them and
+            // collapsed our overlay. The wrapper anchors to the same positioned cell instead.
             const isSeen = Storage.has(shortcode);
 
             const wrapper = document.createElement('div');
@@ -1192,6 +1194,38 @@
             wrapper.appendChild(overlay);
             wrapper.appendChild(btn);
             linkEl.appendChild(wrapper);
+        },
+
+        // Warns once if an overlay doesn't line up with its thumbnail, so a future Instagram
+        // layout change is reported clearly instead of silently hiding the checkmarks.
+        // Reads only (no writes) to avoid layout thrashing.
+        verifyGridGeometry(links) {
+            try {
+                if (this._geometryWarned) return;
+                const tolerance = CONFIG.GEOMETRY_TOLERANCE_PX;
+
+                const drifted = links.some(link => {
+                    const wrapper = link.querySelector(`.${CONFIG.UI_PREFIX}-grid-wrapper`);
+                    const media = link.querySelector('img, video') || link;
+                    if (!wrapper || !media.isConnected) return false;
+
+                    const w = wrapper.getBoundingClientRect();
+                    const m = media.getBoundingClientRect();
+                    if (!m.width || !m.height) return false; // not rendered yet — can't judge
+
+                    return Math.abs(w.width - m.width) > tolerance
+                        || Math.abs(w.height - m.height) > tolerance
+                        || Math.abs(w.left - m.left) > tolerance
+                        || Math.abs(w.top - m.top) > tolerance;
+                });
+
+                if (drifted) {
+                    this._geometryWarned = true;
+                    console.warn('[IG Tracker][UI] Seen-overlay does not match the post thumbnail size. Instagram may have changed its grid layout — checkmarks may look misplaced.');
+                }
+            } catch (e) {
+                console.warn('[IG Tracker][UI] Geometry check failed:', e);
+            }
         },
 
         injectActionBarUI(anchorElement, originalSvg, shortcode) {
@@ -1773,6 +1807,7 @@
 
             const links = document.querySelectorAll(`a[href*="/p/"]:not(.${CONFIG.UI_PREFIX}-processed), a[href*="/reel/"]:not(.${CONFIG.UI_PREFIX}-processed)`);
             const isProfileReelsTab = PageContext.isProfileReelsTab();
+            const injectedLinks = [];
 
             links.forEach(link => {
                 if (!isProfileReelsTab && !link.querySelector('img, video')) {
@@ -1784,10 +1819,15 @@
                 if (shortcode) {
                     link.classList.add(`${CONFIG.UI_PREFIX}-processed`);
                     UI.injectGridUI(link, shortcode);
+                    injectedLinks.push(link);
                 } else {
                     link.classList.add(`${CONFIG.UI_PREFIX}-processed`);
                 }
             });
+
+            if (injectedLinks.length) {
+                requestAnimationFrame(() => UI.verifyGridGeometry(injectedLinks));
+            }
         },
 
         scanActionBar() {
