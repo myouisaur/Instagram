@@ -2,7 +2,7 @@
 // @name         [Instagram] Viewed Post Marker
 // @namespace    https://github.com/myouisaur/Instagram
 // @icon         https://www.instagram.com/favicon.ico
-// @version      8.8
+// @version      8.9
 // @description  Manually mark Instagram posts as seen, jump straight to unviewed ones, with silent cross-device synchronization.
 // @author       Xiv
 // @match        *://*.instagram.com/*
@@ -302,6 +302,7 @@
     // =========================================================
     const PostExpander = {
         _resizeHandler: null,
+        _spacerWarned: false,
 
         apply(rightPanel) {
             try {
@@ -387,21 +388,41 @@
                 const availableWidth = row.clientWidth - rightPanel.getBoundingClientRect().width;
                 if (!availableHeight || !availableWidth) return;
 
-                let targetHeight = availableHeight;
-                let targetWidth = targetHeight * aspectRatio;
-
-                if (targetWidth > availableWidth) {
-                    targetWidth = availableWidth;
-                    targetHeight = targetWidth / aspectRatio;
-                }
+                // Always fill the full row height. When width is the limiting side (Instagram caps
+                // the post area), the media keeps its width and gets extra letterbox space
+                // instead of shrinking the whole panel to preserve the ratio.
+                const targetHeight = availableHeight;
+                const targetWidth = Math.min(availableWidth, targetHeight * aspectRatio);
 
                 leftPanel.style.setProperty('width', `${targetWidth}px`, 'important');
                 leftPanel.style.setProperty('height', `${targetHeight}px`, 'important');
                 leftPanel.style.setProperty('max-width', `${targetWidth}px`, 'important');
                 leftPanel.style.setProperty('max-height', `${targetHeight}px`, 'important');
+
+                this.syncCarouselSpacer(leftPanel, targetWidth, targetHeight);
             } catch (e) {
                 console.warn('[IG Tracker][PostExpander] Failed to size media panel:', e);
             }
+        },
+
+        // Instagram's carousel derives its own height from an inline aspect-ratio spacer. If
+        // that spacer keeps the native ratio, the carousel stays shorter than the panel we just
+        // sized. Matching it to the panel makes the black area fill the full height. The
+        // original value is saved so teardown can restore it exactly.
+        syncCarouselSpacer(leftPanel, width, height) {
+            const spacer = leftPanel.querySelector('[style*="aspect-ratio"]');
+            if (!spacer) {
+                if (!this._spacerWarned) {
+                    this._spacerWarned = true;
+                    console.warn('[IG Tracker][PostExpander] Could not find the carousel spacer. The media may not fill the full post height.');
+                }
+                return;
+            }
+
+            if (!('xivOrigAspect' in spacer.dataset)) {
+                spacer.dataset.xivOrigAspect = spacer.style.getPropertyValue('aspect-ratio');
+            }
+            spacer.style.setProperty('aspect-ratio', `${width} / ${height}`);
         },
 
         expandCommentScrollArea(rightPanel) {
@@ -448,6 +469,13 @@
                     el.style.removeProperty('max-width');
                     el.style.removeProperty('max-height');
                     delete el.dataset.xivAspectRatio;
+                });
+
+                document.querySelectorAll('[data-xiv-orig-aspect]').forEach(el => {
+                    const original = el.dataset.xivOrigAspect;
+                    if (original) el.style.setProperty('aspect-ratio', original);
+                    else el.style.removeProperty('aspect-ratio');
+                    delete el.dataset.xivOrigAspect;
                 });
 
                 if (this._resizeHandler) {
@@ -1871,30 +1899,37 @@
                         existingBtn.dataset.shortcode = shortcode;
                         UI.renderActionIcon(existingBtn, Storage.has(shortcode), existingBtn.dataset.svgClass || '');
                     }
+                    // Instagram can reuse the same elements on Back/Forward after teardown cleared
+                    // our layout state — the expansion must be rebuilt even though the button exists.
+                    this.applyPostLayout(svg);
                     return;
                 }
 
                 svg.classList.add(`${CONFIG.UI_PREFIX}-processed`);
                 UI.injectActionBarUI(anchor, svg, shortcode);
-
-                // --- Apply Precision Layout Fixes for the Action Bar & Right Panel ---
-                const section = svg.closest('section');
-                if (section) {
-                    section.classList.add(`${CONFIG.UI_PREFIX}-action-section`);
-
-                    let rightPanel = section.closest('.x4h1yfo');
-                    if (!rightPanel) {
-                        const article = section.closest('article');
-                        if (article && article.children.length >= 2) {
-                            rightPanel = article.lastElementChild;
-                        }
-                    }
-                    if (rightPanel) {
-                        rightPanel.classList.add(`${CONFIG.UI_PREFIX}-right-panel`);
-                        PostExpander.apply(rightPanel);
-                    }
-                }
+                this.applyPostLayout(svg);
             });
+        },
+
+        // Precision layout fixes for the action bar and right panel. Idempotent, so it is safe
+        // to call for both freshly injected and already-injected action bars.
+        applyPostLayout(svg) {
+            const section = svg.closest('section');
+            if (!section) return;
+
+            section.classList.add(`${CONFIG.UI_PREFIX}-action-section`);
+
+            let rightPanel = section.closest('.x4h1yfo');
+            if (!rightPanel) {
+                const article = section.closest('article');
+                if (article && article.children.length >= 2) {
+                    rightPanel = article.lastElementChild;
+                }
+            }
+            if (!rightPanel) return;
+
+            rightPanel.classList.add(`${CONFIG.UI_PREFIX}-right-panel`);
+            PostExpander.apply(rightPanel);
         }
     };
 
