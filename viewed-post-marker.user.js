@@ -2,8 +2,8 @@
 // @name         [Instagram] Viewed Post Marker
 // @namespace    https://github.com/myouisaur/Instagram
 // @icon         https://www.instagram.com/favicon.ico
-// @version      8.9
-// @description  Manually mark Instagram posts as seen, jump straight to unviewed ones, with silent cross-device synchronization.
+// @version      9.7
+// @description  Mark Instagram posts as viewed with silent cross-device sync, and hide viewed posts or Reels from profile grids with a tap.
 // @author       Xiv
 // @match        *://*.instagram.com/*
 // @grant        GM_setValue
@@ -77,26 +77,184 @@
         POST_EXPAND_MIN_HEIGHT: '600px',
         POST_EXPAND_PREFERRED_HEIGHT: '88vh',
         POST_EXPAND_MAX_HEIGHT: '1300px',
-        POST_EXPAND_MIN_OVERFLOW_PX: 20,
-
-        // --- Unviewed Post Navigator ---
-        NAV_EXTEND_STEP_WAIT_MS: 1000,
-        // Escalating wait durations tried, in order, when a scroll step shows no growth yet —
-        // each stage is a longer grace window than the last before the step is finally trusted
-        // as a genuine "no growth" reading. A single fixed timeout (even a generous one) has a
-        // breaking point on a slow enough connection; an escalating sequence degrades instead of
-        // failing outright. Tune by editing this array — no code changes needed.
-        NAV_EXTEND_GRACE_WAIT_STAGES_MS: [250, 500, 1250],
-        NAV_EXTEND_DEAD_END_THRESHOLD: 3,
-        NAV_END_MESSAGE_DURATION_MS: 2000,
-        NAV_CONFIRM_ANCHOR_MAX_STEPS: 5
+        POST_EXPAND_MIN_OVERFLOW_PX: 20
     };
 
     const ICONS = {
         eye: "M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z",
-        check: "M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z",
-        chevronLeft: "M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z",
-        chevronRight: "M8.59 16.59L13.17 12 8.59 7.41 10 6l6 6-6 6z"
+        check: "M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"
+    };
+
+    // =========================================================
+    // HIDER CONFIGURATION (profile-grid toggles for Reels and viewed posts)
+    // =========================================================
+    const HIDER = {
+        DEBUG: false,
+        LOG_PREFIX: 'IG Tracker',
+
+        // --- Storage Keys (session only, never synced) ---
+        STORAGE_KEY: 'xiv_revealed_reels_session',
+
+        // --- Feature Flags ---
+        FEATURES: {
+            AUTO_LOAD: true,               // Keeps loading posts while every post on screen is hidden by a toggle
+            KEEP_GRID_UNDER_POST_MODAL: true, // Leaves the hidden posts alone while a post opens as a pop-up over the profile
+            AUTO_LOAD_IN_BACKGROUND: true  // Keeps trying while the tab is hidden (the browser may still slow Instagram's own loading)
+        },
+
+        // --- Routes ---
+        ROUTES: {
+            // /p/abc/, /reel/abc/ or /username/p/abc/ (the pop-up version of a post)
+            POST_PATH: /^\/(?:[^/]+\/)?(?:p|reel|reels)\/[^/]+/
+        },
+
+        // --- Timing (ms) ---
+        TIMING: {
+            ROUTE_RESCAN_MS: [150, 400, 800],
+            AUTOLOAD_DELAY_MS: 500,
+            WAIT_NOTICE_LINGER_MS: 3000,
+            AUTOLOAD_HOP_RESTORE_MS: 180,
+            RESIZE_DEBOUNCE_MS: 200,
+            BADGE_POP_MS: 360,
+            REFLOW_MS: 800 // posts gliding into place when a toggle flips
+        },
+
+        // --- Motion: one place to tune how fast and soft every animation feels ---
+        MOTION: {
+            EASE: 'cubic-bezier(0.4, 0, 0.2, 1)',
+            EASE_SPRING: 'cubic-bezier(0.34, 1.25, 0.64, 1)', // slight overshoot for the knob and glyphs
+            SHORT: '0.5s',
+            MEDIUM: '0.75s',
+            LONG: '0.95s'
+        },
+
+        // --- Limits ---
+        LIMITS: {
+            AUTOLOAD_VIEWPORT_FACTOR: 1.5,        // "enough content" = last visible post sits below 1.5 screens
+            AUTOLOAD_HOP_AFTER_STALLS: 2,         // escalate from tiny nudge to bottom hop after N stalls
+            AUTOLOAD_MAX_STALLS: 4,               // stop nudging after N nudges with nothing new loading
+            AUTOLOAD_MAX_HIDDEN_ONLY_BATCHES: 30, // circuit breaker: consecutive batches with nothing visible
+            RUNWAY_VH: 250,                       // temporary scroll room (in vh) while everything loaded is hidden
+            REFLOW_MAX_CELLS: 300,                // cap on posts animated per reflow
+            CAPTION_RESERVE_CHARS: 10,            // caption width kept free from the start ("999 hidden"), so the pill never resizes
+            AUTOLOAD_NOTICE_AFTER_NUDGES: 3,
+            AUTOLOAD_MAX_BACKGROUND_NUDGES: 60,   // stop trying in a hidden tab after N attempts; resumes when the tab returns
+            TOP_BAR_MAX_HEIGHT_RATIO: 0.16        // a fixed bar taller than this share of the screen is not a header
+        },
+
+        // --- Layout (fallbacks only: real column count and gaps are measured from Instagram's own grid) ---
+        LAYOUT: {
+            GRID_COLUMNS: 3,
+            GRID_GAP: 'clamp(0.0625rem, 0.3vw, 0.25rem)',
+            PILL_LANE_HEIGHT_REM: 3.75,    // empty space reserved above the posts for the pills
+            PILL_LANE_OFFSET_REM: 0.5625,  // fallback gap from the top of the lane, used only until the pills can be measured
+            PILL_ROW_GAP: '0.5rem',        // space between the two pills
+            STICKY_TOP_MIN_REM: 0.875,     // pills' gap from the top of the screen once pinned
+            VIEWPORT_EDGE_PAD_REM: 0.75,   // keeps the pills fully on screen on narrow windows
+            ROOT_FALLBACK_FONT_PX: 16
+        },
+
+        // --- Selectors ---
+        SELECTORS: {
+            MAIN_CONTAINER: 'main, div[role="main"]',
+            TABLIST: '[role="tablist"]',
+            TOP_HEADERS: 'header, nav, div[role="banner"], div[role="navigation"]',
+            NEW_REELS: ':is(main, div[role="main"]) a:is([href*="/reel/"], [href*="/reels/"]):has(img, video):not([data-xiv-overlay-injected])',
+            ALL_INJECTED_REELS: 'a[data-xiv-overlay-injected="true"]',
+            POST_LINKS: ':is(main, div[role="main"]) a:is([href*="/p/"], [href*="/reel/"], [href*="/reels/"]):has(img, video)',
+            POST_ANCHOR: 'a[href*="/p/"], a[href*="/reel/"], a[href*="/reels/"]',
+            GRID_ROW: 'div._ac7v',
+            GRID_CONTAINER: '[data-xiv-grid-container="true"]',
+            GRID_CELLS: '[data-xiv-grid-row="true"] > *'
+        },
+
+        // --- DOM Identifiers ---
+        IDS: {
+            PILL_ANCHOR: 'xiv-pill-anchor',
+            PILL_ROW: 'xiv-pill-row',
+            PILL_LANE: 'xiv-pill-lane'
+        },
+
+        // --- CSS Classes ---
+        PILL_GLASS_LAYERS: ['lens', 'scatter', 'chroma', 'rim'],
+
+        // --- Stroke icon parts (24x24 grid, round caps): a frame plus two glyphs that crossfade with state ---
+        GLYPHS: {
+            REELS: {
+                FRAME: 'M8 3h8a5 5 0 0 1 5 5v8a5 5 0 0 1-5 5H8a5 5 0 0 1-5-5V8a5 5 0 0 1 5-5z',
+                SHOWN: 'M10 8.75v6.5L15.25 12z',
+                HIDDEN: 'M9.25 9.25l5.5 5.5M14.75 9.25l-5.5 5.5'
+            },
+            VIEWED: {
+                FRAME: 'M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z',
+                SHOWN: 'M12 9.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z',
+                HIDDEN: 'M4.5 19.5L19.5 4.5'
+            }
+        },
+
+        // --- The two toggles. Order here is the order of the pills on screen. ---
+        FILTERS: {
+            reels: {
+                ROOT_ATTR: 'xivRemoveReels',
+                CELL_ATTR: 'xivReelCell',
+                CELL_SELECTOR: '[data-xiv-reel-cell="true"]',
+                SHORTCUT_CODE: 'KeyH', // Alt + Shift + H
+                GLYPHS: 'REELS',
+                LABEL: 'Reels',
+                ARIA: 'Show Reels',
+                TITLE: 'Show or hide Reels in the grid (Alt + Shift + H)',
+                GROUP: 'Reels visibility',
+                count: (n) => (n === 1 ? '1 Reel hidden' : `${n} Reels hidden`)
+            },
+            viewed: {
+                ROOT_ATTR: 'xivHideViewed',
+                CELL_ATTR: 'xivViewedCell',
+                CELL_SELECTOR: '[data-xiv-viewed-cell="true"]',
+                SHORTCUT_CODE: 'KeyV', // Alt + Shift + V
+                GLYPHS: 'VIEWED',
+                LABEL: 'Viewed',
+                ARIA: 'Show viewed posts',
+                TITLE: 'Show or hide viewed posts in the grid (Alt + Shift + V)',
+                GROUP: 'Viewed posts visibility',
+                count: (n) => (n === 1 ? '1 viewed post hidden' : `${n} viewed posts hidden`)
+            }
+        },
+
+        // --- UI Text ---
+        TEXT: {
+            PILL_ON: 'On',
+            PILL_OFF: 'Off',
+            PAUSED: 'Paused: lots of hidden posts in a row.',
+            WAITING_FOR_TAB: 'Paused: bring this window into view to keep loading.',
+            RESUME: 'Resume',
+            CAPTION_SHOWN: 'All shown',
+            CAPTION_NONE: 'None hidden',
+            hidden: (n) => `${n.toLocaleString()} hidden`
+        },
+
+        // --- Theme ---
+        THEME: {
+            DARK: {
+                COVER_BG: '#0c1014', // Matches exact IG Dark Mode
+                BTN_BG: 'rgba(30, 30, 30, 0.85)',
+                BTN_TEXT: '#ffffff',
+                BTN_BORDER: 'rgba(255, 255, 255, 0.15)',
+                PILL_BG: 'rgba(255, 255, 255, 0.14)',
+                PILL_TEXT: 'rgba(255, 255, 255, 0.96)',
+                TRACK_BG: 'rgba(0, 0, 0, 0.34)',
+                TRACK_ON_BG: 'rgba(255, 255, 255, 0.34)',
+            },
+            LIGHT: {
+                COVER_BG: '#FFFFFF', // Matches IG Light Mode
+                BTN_BG: 'rgba(255, 255, 255, 0.95)',
+                BTN_TEXT: '#000000',
+                BTN_BORDER: 'rgba(0, 0, 0, 0.1)',
+                PILL_BG: 'rgba(0, 0, 0, 0.10)',
+                PILL_TEXT: '#000000',
+                TRACK_BG: 'rgba(0, 0, 0, 0.14)',
+                TRACK_ON_BG: 'rgba(0, 0, 0, 0.30)',
+            }
+        }
     };
 
     // =========================================================
@@ -289,11 +447,6 @@
         // The dedicated "Reels" tab of a profile, e.g. /username/reels/
         isProfileReelsTab() {
             return /^\/[^/]+\/reels\/?$/.test(window.location.pathname);
-        },
-
-        // The main "Posts" grid of a profile, e.g. /username/ (root only, not /username/reels/ or /username/tagged/)
-        isProfileMainGrid() {
-            return /^\/[^/]+\/?$/.test(window.location.pathname);
         }
     };
 
@@ -529,7 +682,6 @@
             try {
                 PostExpander.teardown();
                 App.resetActionBarMarkers();
-                Navigator.reset();
                 requestAnimationFrame(() => App.scanAll());
             } catch (e) {
                 console.warn('[IG Tracker][Router] Navigation handling failed:', e);
@@ -1033,89 +1185,7 @@
                     from { opacity: 1; transform: translateX(0) scale(1); }
                     to { opacity: 0; transform: translateX(20px) scale(0.95); }
                 }
-
-                /* ----------------- UNVIEWED POST NAVIGATOR ----------------- */
-                .${CONFIG.UI_PREFIX}-nav-widget {
-                    position: fixed;
-                    top: clamp(0.75rem, 2vh, 1.5rem);
-                    right: clamp(0.75rem, 2vw, 1.5rem);
-                    display: none;
-                    align-items: center;
-                    gap: 0.4rem;
-                    background: rgba(20, 20, 20, 0.9);
-                    backdrop-filter: blur(10px);
-                    border: 1px solid rgba(255, 255, 255, 0.12);
-                    border-radius: 999px;
-                    padding: 0.35rem 0.5rem;
-                    z-index: 999998;
-                    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
-                    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-                }
-                .${CONFIG.UI_PREFIX}-nav-widget.visible {
-                    display: flex;
-                }
-                .${CONFIG.UI_PREFIX}-nav-btn {
-                    display: flex;
-                    align-items: center;
-                    justify-content: center;
-                    width: clamp(1.9rem, 4vw, 2.2rem);
-                    height: clamp(1.9rem, 4vw, 2.2rem);
-                    border-radius: 50%;
-                    border: none;
-                    background: rgba(255, 255, 255, 0.08);
-                    cursor: pointer;
-                    transition: background 0.2s ease, transform 0.15s ease;
-                    outline: none;
-                    -webkit-tap-highlight-color: transparent;
-                }
-                .${CONFIG.UI_PREFIX}-nav-btn:hover:not(:disabled) {
-                    background: rgba(255, 255, 255, 0.18);
-                }
-                .${CONFIG.UI_PREFIX}-nav-btn:focus-visible {
-                    box-shadow: 0 0 0 2px #60a5fa;
-                }
-                .${CONFIG.UI_PREFIX}-nav-btn:active:not(:disabled) {
-                    transform: scale(0.9);
-                }
-                .${CONFIG.UI_PREFIX}-nav-btn:disabled {
-                    opacity: 0.35;
-                    cursor: not-allowed;
-                }
-                .${CONFIG.UI_PREFIX}-nav-btn svg {
-                    width: 1.1rem;
-                    height: 1.1rem;
-                    fill: #fff;
-                }
-                .${CONFIG.UI_PREFIX}-nav-btn.spinning svg {
-                    animation: xivNavSpin 0.8s linear infinite;
-                }
-                @keyframes xivNavSpin {
-                    from { transform: rotate(0deg); }
-                    to { transform: rotate(360deg); }
-                }
-                .${CONFIG.UI_PREFIX}-nav-status {
-                    color: #eee;
-                    font-size: 0.78rem;
-                    font-weight: 600;
-                    min-width: 4.5rem;
-                    text-align: center;
-                    white-space: nowrap;
-                    user-select: none;
-                }
-
-                /* Persistent highlight applied to the currently selected unviewed post. Targets the
-                   overlay (not the <a>) so it always paints above the thumbnail image, using an
-                   inset ring that can't be clipped by ancestor overflow rules. Stays until the
-                   navigator moves to a different post or the selection is cleared — no timed fade. */
-                .${CONFIG.UI_PREFIX}-grid-wrapper.${CONFIG.UI_PREFIX}-nav-highlight::before {
-                    content: '';
-                    position: absolute;
-                    inset: 0;
-                    box-shadow: inset 0 0 0 0.3rem #60a5fa;
-                    background: rgba(96, 165, 250, 0.18);
-                    pointer-events: none;
-                }
-            `;
+            ` + Hider.buildCss();
             document.head.appendChild(style);
 
             document.addEventListener(`${CONFIG.UI_PREFIX}-sync`, (e) => {
@@ -1125,6 +1195,7 @@
                 gridWrappers.forEach(wrapper => {
                     const overlay = wrapper.querySelector(`.${CONFIG.UI_PREFIX}-overlay`);
                     const btn = wrapper.querySelector(`.${CONFIG.UI_PREFIX}-grid-btn`);
+                    Hider.onViewedChange(wrapper.parentElement, isSeen);
                     if (isSeen) {
                         overlay.classList.add('active');
                         btn.classList.add('active');
@@ -1222,6 +1293,7 @@
             wrapper.appendChild(overlay);
             wrapper.appendChild(btn);
             linkEl.appendChild(wrapper);
+            Hider.markViewedNow(linkEl, isSeen);
         },
 
         // Warns once if an overlay doesn't line up with its thumbnail, so a future Instagram
@@ -1301,479 +1373,1831 @@
     };
 
     // =========================================================
-    // UNVIEWED POST NAVIGATOR MODULE
+    // PROFILE GRID HIDER MODULE
+    // Two glass pills above a profile's posts: one hides Reels, one hides viewed posts.
+    // Hidden posts are removed from the grid layout so the rest reflow, and loading
+    // continues until something visible turns up.
     // =========================================================
-    const Navigator = {
-        cursorShortcode: null,
-        isSearching: false,
-        reachedEnd: false,
-        reachedStart: false,
-        els: {},
+    const Hider = (() => {
+        const FILTER_NAMES = Object.keys(HIDER.FILTERS);
+        const SVG_NS = 'http://www.w3.org/2000/svg';
 
-        // Append-only record of every grid item ever seen this page/profile, populated passively
-        // as the normal grid scan runs (no separate "scan mode" needed) and extended actively when
-        // Next/Prev can't find anything further and force-scrolls to look for more. Stores the
-        // scroll position each post was first seen at, never the element itself — Instagram can
-        // unmount/remount grid nodes (virtualization), which would leave a cached element silently
-        // detached and unusable later.
-        knownItems: new Map(),
-        // True page-order sequence of shortcodes, maintained independently of knownItems'
-        // insertion order. Insertion order reflects scan time, not page position — scrolling up
-        // from mid-profile would otherwise append the real first posts to the END of the
-        // sequence instead of the front (and symmetrically for scrolling down to the real end).
-        // Merged incrementally in mergeOrder() using each scan's DOM order as ground truth.
-        orderedShortcodes: [],
-        _lastKnownSize: 0,
+        const log = (module, ...args) => {
+            if (HIDER.DEBUG) console.log(`[${HIDER.LOG_PREFIX}][${module}]`, ...args);
+        };
 
-        // True once the profile's real top/bottom has actually been scrolled to and scanned in
-        // this tab session — NOT the same as reachedEnd/reachedStart, which only mean "no
-        // candidate found among what's currently known." Without this distinction, the very
-        // first Next/Previous press of a session could report "1/N" or "N/N" against whatever
-        // happened to be scanned from a mid-scroll position, mislabeling a middle post as the
-        // true first/last. Resets with the rest of the navigator state on SPA navigation or
-        // page refresh — deliberately in-memory only, never persisted.
-        hasConfirmedStart: false,
-        hasConfirmedEnd: false,
+        const warn = (module, message, ...args) => {
+            console.warn(`[${HIDER.LOG_PREFIX}][${module}] ${message}`, ...args);
+        };
 
-        _highlightedEl: null,
-        _endMessageTimer: null,
+        const haltEvent = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+        };
 
-        init() {
-            if (document.getElementById(`${CONFIG.UI_PREFIX}-nav-widget`)) return; // duplicate-init guard
-            this.injectWidget();
-            this.bindEvents();
-            this.render();
-        },
+        const setText = (el, text) => {
+            if (el.textContent !== text) el.textContent = text;
+        };
 
-        injectWidget() {
-            const widget = document.createElement('div');
-            widget.id = `${CONFIG.UI_PREFIX}-nav-widget`;
-            widget.className = `${CONFIG.UI_PREFIX}-nav-widget`;
+        const isTypingTarget = (target) => (
+            target instanceof HTMLElement &&
+            (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))
+        );
 
-            const prevBtn = document.createElement('button');
-            prevBtn.className = `${CONFIG.UI_PREFIX}-nav-btn`;
-            prevBtn.title = 'Previous unviewed post';
-            prevBtn.setAttribute('aria-label', 'Previous unviewed post');
-            prevBtn.appendChild(Utils.createSVG(ICONS.chevronLeft));
+        const prefersReducedMotion = () => (
+            Boolean(window.matchMedia) && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        );
 
-            const status = document.createElement('span');
-            status.className = `${CONFIG.UI_PREFIX}-nav-status`;
-            status.textContent = '';
+        // =========================================================
+        // STATE (per tab load, intentionally not persisted)
+        // =========================================================
+        const filters = Object.fromEntries(FILTER_NAMES.map(name => [name, false]));
+        let pillBar = null;
+        let gridObserver = null;
+        let lastUrl = '';
+        let profilePath = '';
+        let postOverlayOpen = false;
+        let waitNoticeTimer = null;
+        let scanQueued = false;
+        let warnedRowFallback = false;
+        let resizeTimer = null;
+        let dockRafId = 0;
 
-            const nextBtn = document.createElement('button');
-            nextBtn.className = `${CONFIG.UI_PREFIX}-nav-btn`;
-            nextBtn.title = 'Next unviewed post';
-            nextBtn.setAttribute('aria-label', 'Next unviewed post');
-            nextBtn.appendChild(Utils.createSVG(ICONS.chevronRight));
+        const autoLoad = {
+            timer: null,
+            lastTotal: 0,
+            lastVisible: 0,
+            stalls: 0,
+            hiddenOnlyBatches: 0,
+            nudged: false,
+            paused: false,
+            waitingForTab: false,
+            runway: false,
+            backgroundNudges: 0
+        };
 
-            widget.appendChild(prevBtn);
-            widget.appendChild(status);
-            widget.appendChild(nextBtn);
-            document.body.appendChild(widget);
+        const anyFilterActive = () => FILTER_NAMES.some(name => filters[name]);
 
-            this.els = { widget, prevBtn, nextBtn, status };
-        },
+        const setRootFlag = (attr, enabled) => {
+            const root = document.documentElement;
+            if (enabled) root.dataset[attr] = 'true';
+            else delete root.dataset[attr];
+        };
 
-        bindEvents() {
-            this.els.prevBtn.addEventListener('click', () => this.go('prev'));
-            this.els.nextBtn.addEventListener('click', () => this.go('next'));
-        },
+        // =========================================================
+        // SESSION STATE (which Reels the user uncovered this tab session)
+        // =========================================================
+        const getReelID = (href) => {
+            const match = href.match(/\/reels?\/([^\/?#]+)/);
+            return match ? match[1] : null;
+        };
 
-        // Called on SPA navigation — a different profile/page means everything known so far is
-        // no longer relevant.
-        reset() {
-            this.cursorShortcode = null;
-            this.reachedEnd = false;
-            this.reachedStart = false;
-            this.hasConfirmedStart = false;
-            this.hasConfirmedEnd = false;
-            this.knownItems.clear();
-            this.orderedShortcodes = [];
-            this._lastKnownSize = 0;
-            this.isSearching = false;
-            this.clearHighlight();
-            clearTimeout(this._endMessageTimer);
-            this.render();
-        },
+        const getSessionRevealedSet = () => {
+            try {
+                return new Set(JSON.parse(sessionStorage.getItem(HIDER.STORAGE_KEY) || '[]'));
+            } catch {
+                return new Set();
+            }
+        };
 
-        // Passively records every processed grid link currently in the DOM. Cheap and safe to call
-        // on every normal grid scan — only new shortcodes are added, existing ones are left alone.
-        // On a profile's main "Posts" grid, cross-posted Reels are excluded — they belong to the
-        // Reels tab, not the grid.
-        recordKnownItems() {
-            if (!PageContext.shouldScanGrid()) return;
+        const saveSessionRevealedSet = (revealedSet) => {
+            try {
+                sessionStorage.setItem(HIDER.STORAGE_KEY, JSON.stringify([...revealedSet]));
+            } catch (err) {
+                log('Session', 'Could not save revealed Reels (storage unavailable).', err);
+            }
+        };
 
-            const skipReels = PageContext.isProfileMainGrid() && !PageContext.isProfileReelsTab();
-            const links = document.querySelectorAll(
-                `a.${CONFIG.UI_PREFIX}-processed[href*="/p/"], a.${CONFIG.UI_PREFIX}-processed[href*="/reel/"]`
-            );
-            const currentScrollY = window.scrollY;
+        const updateSessionState = (reelID, isRevealed) => {
+            if (!reelID) return;
+            const state = getSessionRevealedSet();
+            isRevealed ? state.add(reelID) : state.delete(reelID);
+            saveSessionRevealedSet(state);
+        };
 
-            // Every currently-mounted processed link, in true DOM order — a contiguous window
-            // of the real page sequence, regardless of which shortcodes in it are already known.
-            const domOrderWindow = [];
+        // =========================================================
+        // THEME OBSERVER (Detects manual IG dark mode toggles)
+        // =========================================================
+        const syncThemeState = () => {
+            const html = document.documentElement;
+            let theme = null;
 
-            links.forEach(link => {
-                if (link.closest('[role="dialog"]')) return;
-
-                const href = link.getAttribute('href');
-                if (skipReels && href.includes('/reel/')) return;
-
-                const shortcode = Utils.extractShortcode(href);
-                if (!shortcode) return;
-
-                domOrderWindow.push(shortcode);
-                if (!this.knownItems.has(shortcode)) {
-                    this.knownItems.set(shortcode, { shortcode, scrollY: currentScrollY });
+            if (html.classList.contains('dark') || html.classList.contains('__fb-dark-mode') || html.getAttribute('data-theme') === 'dark') {
+                theme = 'dark';
+            } else if (html.classList.contains('light') || html.classList.contains('__fb-light-mode') || html.getAttribute('data-theme') === 'light') {
+                theme = 'light';
+            } else if (document.body) {
+                const bodyBg = window.getComputedStyle(document.body).backgroundColor;
+                const rgb = bodyBg.match(/\d+/g);
+                if (rgb && rgb.length >= 3 && rgb[3] !== '0') {
+                    const brightness = (parseInt(rgb[0]) * 299 + parseInt(rgb[1]) * 587 + parseInt(rgb[2]) * 114) / 1000;
+                    theme = brightness < 128 ? 'dark' : 'light';
                 }
+            }
+
+            if (theme !== html.dataset.xivTheme) {
+                if (theme) html.dataset.xivTheme = theme;
+                else delete html.dataset.xivTheme;
+                log('Theme', `Synchronized to: ${theme || 'OS Default'}`);
+            }
+        };
+
+        const initThemeObserver = () => {
+            syncThemeState();
+
+            const observer = new MutationObserver((mutations) => {
+                const shouldUpdate = mutations.some(mut => (
+                    mut.type === 'attributes' && ['class', 'data-theme', 'style'].includes(mut.attributeName)
+                ));
+                if (shouldUpdate) requestAnimationFrame(syncThemeState);
             });
 
-            this.mergeOrder(domOrderWindow);
+            observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
 
-            // New posts becoming known means any prior "nothing more to find" conclusion no
-            // longer holds — clear the stoppers so the next press searches again instead of
-            // failing fast on stale information. A confirmed anchor is invalidated the same
-            // way: if IG's own lazy-loading surfaces posts past a boundary we'd already
-            // confirmed, that confirmation is stale and must be re-earned.
-            if (this.knownItems.size > this._lastKnownSize) {
-                this.reachedEnd = false;
-                this.reachedStart = false;
-                this.hasConfirmedStart = false;
-                this.hasConfirmedEnd = false;
-            }
-            this._lastKnownSize = this.knownItems.size;
-        },
-
-        // Merges one scan's DOM-order window into the master page-order sequence. Only
-        // brand-new shortcodes need positioning — each is inserted immediately after the
-        // nearest preceding shortcode in this same window that's already in the master
-        // sequence (or at the very front if nothing precedes it yet). Because the window is
-        // always contiguous, that neighbor relationship is reliable ground truth even though
-        // knownItems itself may have recorded things in a completely different order.
-        mergeOrder(domOrderWindow) {
-            let insertAfterIndex = -1;
-
-            domOrderWindow.forEach(shortcode => {
-                const existingIndex = this.orderedShortcodes.indexOf(shortcode);
-
-                if (existingIndex !== -1) {
-                    insertAfterIndex = existingIndex;
+            const observeBody = () => {
+                if (!document.body) {
+                    requestAnimationFrame(observeBody);
                     return;
                 }
+                observer.observe(document.body, { attributes: true, attributeFilter: ['class', 'style'] });
+                syncThemeState();
+            };
+            observeBody();
+        };
 
-                const insertAt = insertAfterIndex + 1;
-                this.orderedShortcodes.splice(insertAt, 0, shortcode);
-                insertAfterIndex = insertAt;
-            });
-        },
+        // =========================================================
+        // GRID STRUCTURE (rows/cells, used when a toggle removes posts)
+        // =========================================================
 
-        getUnviewedShortcodes() {
-            return this.orderedShortcodes.filter(shortcode => !Storage.has(shortcode));
-        },
-
-        // Establishes ground truth for "position 1" before the first Next press of a session is
-        // allowed to label anything as the first unviewed post. If the tab was already scrolled
-        // mid-profile before the widget was ever used, knownItems would otherwise start from
-        // whatever happened to be on screen — not the real first post. Scrolls up in viewport
-        // steps until the true top is reached, scanning along the way so any posts IG had
-        // virtualized away get remounted and recorded. Bounded by NAV_CONFIRM_ANCHOR_MAX_STEPS
-        // as a circuit breaker against a scroll position that never quite reaches zero.
-        async confirmStart() {
-            if (this.hasConfirmedStart) return;
-
-            let steps = 0;
-            while (window.scrollY > 0 && steps < CONFIG.NAV_CONFIRM_ANCHOR_MAX_STEPS) {
-                window.scrollBy({ top: -window.innerHeight, behavior: 'auto' });
-                await this.waitForSettle();
-                this.recordKnownItems();
-                steps++;
+        // A "cell" is the direct child of a grid row that wraps one post link.
+        const findGridCell = (link) => {
+            const row = link.closest(HIDER.SELECTORS.GRID_ROW);
+            if (row) {
+                let node = link;
+                while (node.parentElement && node.parentElement !== row) node = node.parentElement;
+                if (node.parentElement === row) return node;
             }
 
-            if (steps >= CONFIG.NAV_CONFIRM_ANCHOR_MAX_STEPS) {
-                console.warn('[IG Tracker][Navigator] Gave up confirming the true top after reaching the step limit.');
+            if (!warnedRowFallback) {
+                warnedRowFallback = true;
+                warn('Grid', 'Expected Instagram grid row not found. The site layout may have changed; using a fallback.');
             }
+            return link.parentElement;
+        };
 
-            this.hasConfirmedStart = true;
-            this.reachedStart = true;
-        },
+        // Writes a root CSS variable only when it changed, to avoid needless style churn.
+        const setRootVar = (name, value) => {
+            const root = document.documentElement;
+            if (root.style.getPropertyValue(name) !== value) root.style.setProperty(name, value);
+        };
 
-        // Mirrors confirmStart(): establishes ground truth for "position N/N" before the first
-        // Previous press of a session lands on whatever happens to be the last currently-known
-        // item. Reuses the same growth-stall detection as findNext()'s extend loop, since the
-        // bottom of a profile is only known once IG itself stops lazy-loading more posts.
-        async confirmEnd() {
-            if (this.hasConfirmedEnd) return;
+        // Instagram picks the column count from the window width, so read it from the
+        // real rows. The last row is usually partial, so it is skipped when others exist.
+        const measureGridColumns = (container) => {
+            const rows = Array.from(container.children).filter(row => row.dataset.xivGridRow === 'true');
+            if (rows.length === 0) return 0;
 
-            let consecutiveNoGrowth = 0;
-            let steps = 0;
+            const fullRows = rows.length > 1 ? rows.slice(0, -1) : rows;
+            return Math.max(...fullRows.map(row => row.children.length));
+        };
 
-            while (consecutiveNoGrowth < CONFIG.NAV_EXTEND_DEAD_END_THRESHOLD && steps < CONFIG.NAV_CONFIRM_ANCHOR_MAX_STEPS) {
-                const grew = await this.extendStep(window.innerHeight);
-                consecutiveNoGrowth = grew ? 0 : consecutiveNoGrowth + 1;
-                steps++;
-            }
-
-            if (steps >= CONFIG.NAV_CONFIRM_ANCHOR_MAX_STEPS) {
-                // Cap was hit rather than a genuine end being confirmed (e.g. Instagram's
-                // Suggested Posts section loading indefinitely past the real end of a profile).
-                // Leave both flags false so a later press re-attempts instead of trusting a
-                // conclusion that was never actually earned.
-                console.warn('[IG Tracker][Navigator] Gave up confirming the true end after reaching the step limit — content may be loading indefinitely (e.g. Suggested Posts).');
-                return;
-            }
-
-            this.hasConfirmedEnd = true;
-            this.reachedEnd = true;
-        },
-
-        async go(direction) {
-            if (this.isSearching) return;
-
-            this.isSearching = true;
-            this.setSearchingUI(direction, true);
-            this.render();
-
+        // Reads Instagram's native spacing. Must run BEFORE the first toggle is applied,
+        // because a toggle zeroes the cell margins it would be measuring.
+        const captureGridGaps = () => {
             try {
-                // A fresh session (no cursor yet) must not label a post as "1/N" or "N/N" until
-                // the corresponding end of the profile has actually been confirmed — see
-                // confirmStart()/confirmEnd() for why this matters.
-                if (direction === 'next' && !this.cursorShortcode && !this.hasConfirmedStart) {
-                    await this.confirmStart();
-                } else if (direction === 'prev' && !this.cursorShortcode && !this.hasConfirmedEnd) {
-                    await this.confirmEnd();
-                }
+                const link = document.querySelector(HIDER.SELECTORS.POST_LINKS);
+                const cell = link && findGridCell(link);
+                const row = cell && cell.parentElement;
+                const container = row && row.parentElement;
+                if (!container) return;
 
-                const found = direction === 'next' ? await this.findNext() : await this.findPrev();
-
-                if (found) {
-                    await this.jumpTo(found);
-                } else {
-                    // Dead end confirmed at the current boundary post — deselect instead of
-                    // staying put, so the next press (either direction) starts fresh from the
-                    // first/last unviewed post rather than skipping straight past it.
-                    this.cursorShortcode = null;
-                    this.clearHighlight();
-                    this.showEndMessage(direction === 'next' ? 'No more unviewed' : 'Reached the start');
-                }
-            } catch (e) {
-                console.warn('[IG Tracker][Navigator] Navigation failed:', e);
-            } finally {
-                this.isSearching = false;
-                this.setSearchingUI(direction, false);
-                this.render();
-            }
-        },
-
-        // Looks for the next unviewed post after the cursor among already-known items first;
-        // if none, extends the known set by scrolling down in viewport steps until a new unviewed
-        // post turns up or NAV_EXTEND_DEAD_END_THRESHOLD consecutive steps confirm the real end.
-        async findNext() {
-            let unviewed = this.getUnviewedShortcodes();
-            let cursorIndex = this.cursorShortcode ? unviewed.indexOf(this.cursorShortcode) : -1;
-            let candidate = unviewed[cursorIndex + 1];
-            if (candidate) return candidate;
-
-            // Only the extend-scroll phase gets short-circuited by a prior "confirmed no more"
-            // result — the known-list lookup above always runs fresh, since navigating back
-            // (e.g. via Previous) can put a known-but-unvisited item back within reach.
-            if (this.reachedEnd) return null;
-
-            let consecutiveNoGrowth = 0;
-            let steps = 0;
-
-            // Hard step cap independent of consecutiveNoGrowth: content that keeps "growing"
-            // indefinitely without ever surfacing a candidate (e.g. Instagram's Suggested Posts
-            // section past the real end of a profile, which reuses the same /p/ and /reel/ link
-            // pattern) would otherwise never trip the dead-end threshold, leaving go() stuck
-            // awaiting a promise that never resolves and the nav buttons permanently locked.
-            while (consecutiveNoGrowth < CONFIG.NAV_EXTEND_DEAD_END_THRESHOLD && steps < CONFIG.NAV_CONFIRM_ANCHOR_MAX_STEPS) {
-                const grew = await this.extendStep(window.innerHeight);
-
-                unviewed = this.getUnviewedShortcodes();
-                cursorIndex = this.cursorShortcode ? unviewed.indexOf(this.cursorShortcode) : -1;
-                candidate = unviewed[cursorIndex + 1];
-                if (candidate) return candidate;
-
-                consecutiveNoGrowth = grew ? 0 : consecutiveNoGrowth + 1;
-                steps++;
-            }
-
-            if (steps >= CONFIG.NAV_CONFIRM_ANCHOR_MAX_STEPS) {
-                // Cap was hit rather than a genuine dead end being confirmed — don't latch
-                // reachedEnd, or a later press (e.g. once content settles) would fail fast
-                // against a conclusion that was never actually earned.
-                console.warn('[IG Tracker][Navigator] Gave up looking for the next post after reaching the step limit — content may be loading indefinitely (e.g. Suggested Posts).');
-                return null;
-            }
-
-            this.reachedEnd = true;
-            return null;
-        },
-
-        // Mirrors findNext(): looks backward among known items first, then extends upward by
-        // scrolling in viewport steps. Scrolling up rarely reveals genuinely new posts (Instagram
-        // loads sequentially downward) — this mainly forces Instagram to remount earlier posts
-        // that may have been virtualized away, in case they weren't already known.
-        async findPrev() {
-            let unviewed = this.getUnviewedShortcodes();
-            let cursorIndex = this.cursorShortcode ? unviewed.indexOf(this.cursorShortcode) : -1;
-            let candidate = cursorIndex > 0 ? unviewed[cursorIndex - 1] : (cursorIndex === -1 ? unviewed[unviewed.length - 1] : undefined);
-            if (candidate) return candidate;
-
-            if (this.reachedStart) return null;
-
-            let consecutiveNoGrowth = 0;
-            let steps = 0;
-
-            while (consecutiveNoGrowth < CONFIG.NAV_EXTEND_DEAD_END_THRESHOLD && steps < CONFIG.NAV_CONFIRM_ANCHOR_MAX_STEPS) {
-                if (window.scrollY <= 0) break; // already at the top — nothing more to reveal
-
-                const grew = await this.extendStep(-window.innerHeight);
-
-                unviewed = this.getUnviewedShortcodes();
-                cursorIndex = this.cursorShortcode ? unviewed.indexOf(this.cursorShortcode) : -1;
-                candidate = cursorIndex > 0 ? unviewed[cursorIndex - 1] : (cursorIndex === -1 ? unviewed[unviewed.length - 1] : undefined);
-                if (candidate) return candidate;
-
-                consecutiveNoGrowth = grew ? 0 : consecutiveNoGrowth + 1;
-                steps++;
-            }
-
-            if (steps >= CONFIG.NAV_CONFIRM_ANCHOR_MAX_STEPS) {
-                console.warn('[IG Tracker][Navigator] Gave up looking for the previous post after reaching the step limit.');
-                return null;
-            }
-
-            this.reachedStart = true;
-            return null;
-        },
-
-        // Waits (bounded) for the DOM to settle after a scroll step, then forces an immediate grid
-        // scan so newly loaded posts are tagged right away — avoids racing App's own debounced
-        // observer, which could otherwise report stale results mid-search. Duration is
-        // configurable so callers can grant a longer grace window when a stall is suspected
-        // (see extendStep()) without slowing down the common, fast-loading case.
-        waitForSettle(durationMs = CONFIG.NAV_EXTEND_STEP_WAIT_MS) {
-            return new Promise(resolve => {
-                const container = document.querySelector('main') || document.body;
-                let settled = false;
-
-                const finish = () => {
-                    if (settled) return;
-                    settled = true;
-                    observer.disconnect();
-                    App.scanGrid();
-                    resolve();
+                const px = (value) => {
+                    const parsed = parseFloat(value);
+                    return Number.isFinite(parsed) ? parsed : 0;
                 };
+                const cellStyle = getComputedStyle(cell);
+                const rowStyle = getComputedStyle(row);
+                const containerStyle = getComputedStyle(container);
 
-                const observer = new MutationObserver(Utils.debounce(finish, 250));
-                observer.observe(container, { childList: true, subtree: true });
+                const columnGap = px(rowStyle.columnGap) + px(cellStyle.marginLeft) + px(cellStyle.marginRight);
+                const rowGap = px(containerStyle.rowGap) + px(rowStyle.marginTop) + px(rowStyle.marginBottom)
+                    + px(cellStyle.marginTop) + px(cellStyle.marginBottom);
 
-                setTimeout(finish, durationMs);
+                setRootVar('--xiv-grid-col-gap', `${columnGap}px`);
+                setRootVar('--xiv-grid-row-gap', `${rowGap}px`);
+                log('Grid', `Measured gaps: column ${columnGap}px, row ${rowGap}px.`);
+            } catch (err) {
+                warn('Grid', 'Could not measure Instagram\'s grid spacing; using defaults.', err);
+            }
+        };
+
+        // Marks the grid container and its rows so CSS can flatten them into one grid.
+        const syncGridStructure = () => {
+            const containers = new Set();
+
+            document.querySelectorAll(HIDER.SELECTORS.POST_LINKS).forEach(link => {
+                const cell = findGridCell(link);
+                const container = cell && cell.parentElement && cell.parentElement.parentElement;
+                if (container) containers.add(container);
             });
-        },
 
-        // Scrolls one viewport step and reports whether knownItems grew as a result. A single
-        // fixed-timeout wait is prone to false "no growth" readings on slow connections — new
-        // posts simply haven't arrived yet — which would make the dead-end threshold trip early
-        // and stop the search mid-profile. So the first no-growth reading isn't trusted
-        // immediately: it's rechecked through an escalating sequence of longer waits
-        // (NAV_EXTEND_GRACE_WAIT_STAGES_MS), returning as soon as any stage shows growth.
-        async extendStep(deltaY) {
-            const beforeSize = this.knownItems.size;
-
-            window.scrollBy({ top: deltaY, behavior: 'auto' });
-
-            for (const stageWaitMs of CONFIG.NAV_EXTEND_GRACE_WAIT_STAGES_MS) {
-                await this.waitForSettle(stageWaitMs);
-                this.recordKnownItems();
-
-                if (this.knownItems.size > beforeSize) return true;
-            }
-
-            return false;
-        },
-
-        // Finds the current, live <a> element for a shortcode. Never trusts a cached element
-        // reference — Instagram can unmount/remount grid nodes (virtualization), which would
-        // leave any element captured earlier silently detached and unusable.
-        findLiveLink(shortcode) {
-            const links = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"]');
-            for (const link of links) {
-                if (Utils.extractShortcode(link.getAttribute('href')) === shortcode) {
-                    return link;
+            containers.forEach(container => {
+                container.dataset.xivGridContainer = 'true';
+                for (const row of container.children) {
+                    if (row.dataset.xivGridRow) continue;
+                    if (row.querySelector(HIDER.SELECTORS.POST_ANCHOR)) row.dataset.xivGridRow = 'true';
                 }
+
+                const columns = measureGridColumns(container);
+                if (columns > 0) setRootVar('--xiv-grid-columns', String(columns));
+            });
+        };
+
+        const trySyncGridStructure = () => {
+            try {
+                syncGridStructure();
+            } catch (err) {
+                warn('Grid', 'Could not rearrange the grid. The site layout may have changed.', err);
             }
-            return null;
-        },
+        };
 
-        // Jumps to a post, remounting it first if necessary. If it isn't currently in the DOM,
-        // scrolls to the position it was first seen at to force Instagram to remount that region,
-        // then searches again before giving up.
-        async jumpTo(shortcode) {
-            this.clearHighlight();
+        // True when a toggle that is switched on is currently hiding this post's cell.
+        const isLinkHidden = (link) => {
+            const cell = findGridCell(link);
+            if (!cell) return false;
+            return FILTER_NAMES.some(name => filters[name] && cell.dataset[HIDER.FILTERS[name].CELL_ATTR] === 'true');
+        };
 
-            let link = this.findLiveLink(shortcode);
+        // Keeps what you are looking at in place when posts above or around it appear or vanish:
+        // the first post that is on screen and still visible after the change is the reference,
+        // and the page is scrolled by however far it moved.
+        const keepScrollAnchored = (before) => {
+            for (const [cell, oldRect] of before) {
+                if (oldRect.bottom <= 0) continue;
+                const newRect = cell.getBoundingClientRect();
+                if (newRect.width === 0) continue;
 
-            if (!link) {
-                const known = this.knownItems.get(shortcode);
-                if (known && typeof known.scrollY === 'number') {
-                    window.scrollTo({ top: known.scrollY, behavior: 'auto' });
-                    await this.waitForSettle();
-                    link = this.findLiveLink(shortcode);
-                }
+                const shift = newRect.top - oldRect.top;
+                if (Math.abs(shift) >= 1) window.scrollBy({ top: shift, behavior: 'instant' });
+                return;
             }
+        };
 
-            if (!link) {
-                console.warn(`[IG Tracker][Navigator] Could not locate post ${shortcode} even after scrolling to its recorded position.`);
+        // FLIP: records where nearby posts are, applies the change, then slides each post
+        // from its old spot to its new one so the grid reflows smoothly instead of snapping.
+        const reflowGridSmoothly = (applyChange) => {
+            if (prefersReducedMotion() || typeof Element.prototype.animate !== 'function') {
+                applyChange();
                 return;
             }
 
-            this.cursorShortcode = shortcode;
-            link.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            const viewH = window.innerHeight;
+            const before = new Map();
 
-            const wrapper = link.querySelector(`.${CONFIG.UI_PREFIX}-grid-wrapper`);
-            const target = wrapper || link;
-            target.classList.add(`${CONFIG.UI_PREFIX}-nav-highlight`);
-            this._highlightedEl = target;
-        },
-
-        clearHighlight() {
-            if (!this._highlightedEl) return;
-            this._highlightedEl.classList.remove(`${CONFIG.UI_PREFIX}-nav-highlight`);
-            this._highlightedEl = null;
-        },
-
-        setSearchingUI(direction, isSearching) {
-            const activeBtn = direction === 'next' ? this.els.nextBtn : this.els.prevBtn;
-            activeBtn.classList.toggle('spinning', isSearching);
-        },
-
-        showEndMessage(message) {
-            clearTimeout(this._endMessageTimer);
-            this.els.status.textContent = message;
-            this._endMessageTimer = setTimeout(() => this.render(), CONFIG.NAV_END_MESSAGE_DURATION_MS);
-        },
-
-        render() {
-            try {
-                const isEligiblePage = PageContext.shouldScanGrid();
-                this.els.widget.classList.toggle('visible', isEligiblePage);
-                if (!isEligiblePage) return;
-
-                const unviewed = this.getUnviewedShortcodes();
-                const cursorIndex = this.cursorShortcode ? unviewed.indexOf(this.cursorShortcode) : -1;
-                const position = cursorIndex >= 0 ? cursorIndex + 1 : 0;
-
-                this.els.status.textContent = `${position}/${unviewed.length}`;
-
-                this.els.prevBtn.disabled = this.isSearching;
-                this.els.nextBtn.disabled = this.isSearching;
-            } catch (e) {
-                console.warn('[IG Tracker][Navigator] Failed to render:', e);
+            for (const cell of document.querySelectorAll(HIDER.SELECTORS.GRID_CELLS)) {
+                if (before.size >= HIDER.LIMITS.REFLOW_MAX_CELLS) break;
+                const rect = cell.getBoundingClientRect();
+                // Zero-size cells are already hidden; nothing to slide.
+                if (rect.width > 0 && rect.bottom > -viewH && rect.top < viewH * 2) before.set(cell, rect);
             }
-        }
-    };
+
+            applyChange();
+            keepScrollAnchored(before);
+
+            before.forEach((oldRect, cell) => {
+                const newRect = cell.getBoundingClientRect();
+                if (newRect.width === 0) return; // this one just got hidden
+                const dx = oldRect.left - newRect.left;
+                const dy = oldRect.top - newRect.top;
+                if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+
+                cell.animate(
+                    [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'translate(0, 0)' }],
+                    { duration: HIDER.TIMING.REFLOW_MS, easing: HIDER.MOTION.EASE }
+                );
+            });
+        };
+
+        // =========================================================
+        // AUTO-LOAD (keeps Instagram loading while every loaded post is hidden)
+        // =========================================================
+        const cancelAutoLoad = () => {
+            clearTimeout(autoLoad.timer);
+            autoLoad.timer = null;
+        };
+
+        // While everything loaded is hidden the grid collapses and the page may be too short to
+        // scroll, so Instagram never gets a scroll to load the next batch. The runway gives the
+        // grid temporary height so the page can scroll again; it is removed once loading is done.
+        const setRunway = (enabled) => {
+            if (autoLoad.runway === enabled) return;
+            autoLoad.runway = enabled;
+            setRootFlag('xivRunway', enabled);
+        };
+
+        const resetAutoLoad = () => {
+            cancelAutoLoad();
+            setRunway(false);
+            autoLoad.lastTotal = 0;
+            autoLoad.lastVisible = 0;
+            autoLoad.stalls = 0;
+            autoLoad.hiddenOnlyBatches = 0;
+            autoLoad.nudged = false;
+            autoLoad.paused = false;
+            autoLoad.waitingForTab = false;
+            autoLoad.backgroundNudges = 0;
+        };
+
+        const nudgeScroll = (stallLevel) => {
+            const startY = window.scrollY;
+            const startX = window.scrollX;
+
+            // Level 1: a 1px jiggle that fires scroll events without moving the view.
+            if (stallLevel < HIDER.LIMITS.AUTOLOAD_HOP_AFTER_STALLS && !autoLoad.runway) {
+                window.scrollBy({ top: 1, behavior: 'instant' });
+                // Hidden tabs never paint frames, so a timer stands in for the animation frame there.
+                const afterFrame = document.hidden ? (fn) => setTimeout(fn, 0) : requestAnimationFrame;
+                afterFrame(() => window.scrollTo({ left: startX, top: startY, behavior: 'instant' }));
+                return;
+            }
+
+            // Level 2: hop to the page bottom to trip Instagram's loader, then return.
+            const maxY = document.documentElement.scrollHeight - window.innerHeight;
+            window.scrollTo({ left: startX, top: maxY, behavior: 'instant' });
+            setTimeout(() => {
+                // Only restore if the user has not scrolled in the meantime.
+                if (Math.abs(window.scrollY - maxY) < 2) {
+                    window.scrollTo({ left: startX, top: startY, behavior: 'instant' });
+                }
+            }, HIDER.TIMING.AUTOLOAD_HOP_RESTORE_MS);
+        };
+
+        const runAutoLoad = () => {
+            if (!anyFilterActive() || autoLoad.paused || !isProfileGridRoute()) return;
+            if (document.hidden && !HIDER.FEATURES.AUTO_LOAD_IN_BACKGROUND) return;
+
+            const links = Array.from(document.querySelectorAll(HIDER.SELECTORS.POST_LINKS));
+            const visibleLinks = links.filter(link => !isLinkHidden(link));
+            const lastVisible = visibleLinks[visibleLinks.length - 1];
+            const container = document.querySelector(HIDER.SELECTORS.GRID_CONTAINER);
+
+            // With nothing visible yet, measure from the top of the grid instead.
+            const anchor = lastVisible || container;
+            if (!anchor) return;
+            const anchorRect = anchor.getBoundingClientRect();
+            const anchorBottom = lastVisible ? anchorRect.bottom : anchorRect.top;
+
+            const grew = links.length > autoLoad.lastTotal;
+            const visibleGrew = visibleLinks.length > autoLoad.lastVisible;
+
+            if (autoLoad.nudged) {
+                if (grew) {
+                    autoLoad.stalls = 0;
+                    autoLoad.hiddenOnlyBatches = visibleGrew ? 0 : autoLoad.hiddenOnlyBatches + 1;
+                } else if (!document.hidden) {
+                    // A hidden tab cannot tell us whether loading stalled, so only visible readings count.
+                    autoLoad.stalls++;
+                }
+            }
+            autoLoad.lastTotal = links.length;
+            autoLoad.lastVisible = visibleLinks.length;
+
+            // Enough visible content is on screen: nothing to do.
+            if (anchorBottom > window.innerHeight * HIDER.LIMITS.AUTOLOAD_VIEWPORT_FACTOR) {
+                autoLoad.nudged = false;
+                autoLoad.stalls = 0;
+                autoLoad.hiddenOnlyBatches = 0;
+                setRunway(false);
+                return;
+            }
+
+            if (autoLoad.hiddenOnlyBatches >= HIDER.LIMITS.AUTOLOAD_MAX_HIDDEN_ONLY_BATCHES) {
+                autoLoad.paused = true;
+                setRunway(false);
+                warn('AutoLoad', 'Paused after many batches with nothing visible in a row. Press Resume to continue.');
+                updatePills();
+                return;
+            }
+
+            // Nothing new is loading (the end of the profile). Wait for the next page change.
+            if (autoLoad.stalls >= HIDER.LIMITS.AUTOLOAD_MAX_STALLS) {
+                setRunway(false);
+                log('AutoLoad', 'No new posts loading; going idle until the page changes.');
+                return;
+            }
+
+            // Give the page room to scroll first, and let one frame render before hopping, so
+            // Instagram sees its "load more" trigger leave and re-enter the viewport.
+            if (!autoLoad.runway) {
+                setRunway(true);
+                scheduleAutoLoad();
+                return;
+            }
+
+            if (document.hidden && !autoLoad.waitingForTab && autoLoad.backgroundNudges >= HIDER.LIMITS.AUTOLOAD_NOTICE_AFTER_NUDGES) {
+                autoLoad.waitingForTab = true;
+                updatePills();
+            }
+
+            if (document.hidden && ++autoLoad.backgroundNudges > HIDER.LIMITS.AUTOLOAD_MAX_BACKGROUND_NUDGES) {
+                warn('AutoLoad', 'The tab stayed hidden and nothing new loaded; waiting for you to come back to this tab.');
+                return;
+            }
+
+            nudgeScroll(autoLoad.stalls);
+            autoLoad.nudged = true;
+            scheduleAutoLoad();
+        };
+
+        const scheduleAutoLoad = () => {
+            if (!HIDER.FEATURES.AUTO_LOAD || !anyFilterActive() || autoLoad.paused || autoLoad.timer) return;
+            autoLoad.timer = setTimeout(() => {
+                autoLoad.timer = null;
+                try {
+                    runAutoLoad();
+                } catch (err) {
+                    warn('AutoLoad', 'Auto-loading stopped because of an unexpected error.', err);
+                }
+            }, HIDER.TIMING.AUTOLOAD_DELAY_MS);
+        };
+
+        const resumeAutoLoad = () => {
+            resetAutoLoad();
+            updatePills();
+            scheduleAutoLoad();
+        };
+
+        // =========================================================
+        // TOGGLES
+        // =========================================================
+        const setFilter = (name, enabled) => {
+            if (!(name in filters) || filters[name] === enabled) return;
+
+            const wasFlattened = anyFilterActive();
+            filters[name] = enabled;
+
+            // Spacing must be measured before the first toggle changes the layout, and the
+            // rows marked first so the whole change happens in one smooth step, not two.
+            if (enabled && !wasFlattened) {
+                captureGridGaps();
+                trySyncGridStructure();
+            }
+
+            reflowGridSmoothly(() => {
+                setRootFlag(HIDER.FILTERS[name].ROOT_ATTR, enabled);
+                setRootFlag('xivFlatten', anyFilterActive());
+            });
+
+            resetAutoLoad();
+            if (anyFilterActive()) scheduleScan();
+            updatePills();
+            schedulePillPosition();
+            log('Filter', `${name} toggle ${enabled ? 'hiding' : 'showing'} posts.`);
+        };
+
+        const toggleFilter = (name) => setFilter(name, !filters[name]);
+
+        // =========================================================
+        // VIEWED POSTS (the marker tells us which posts are viewed)
+        // =========================================================
+        const markViewedCell = (link, isSeen) => {
+            const cell = findGridCell(link);
+            if (!cell) return;
+            if (isSeen) cell.dataset.xivViewedCell = 'true';
+            else delete cell.dataset.xivViewedCell;
+        };
+
+        // New grid thumbnails are marked before they are ever painted, so a viewed post never flashes.
+        const markViewedNow = (link, isSeen) => {
+            try {
+                if (!isGridActive()) return;
+                markViewedCell(link, isSeen);
+                if (isSeen) scheduleScan();
+            } catch (err) {
+                warn('Viewed', 'Could not mark a post as viewed in the grid.', err);
+            }
+        };
+
+        // Changes to existing thumbnails (a click, or a sync from another device) are batched
+        // into one frame so a burst of cloud updates reflows the grid once, not once per post.
+        const pendingViewedMarks = new Map();
+        let viewedFlushQueued = false;
+
+        const flushViewedMarks = () => {
+            viewedFlushQueued = false;
+            const apply = () => pendingViewedMarks.forEach((isSeen, link) => {
+                if (link.isConnected) markViewedCell(link, isSeen);
+            });
+
+            try {
+                if (filters.viewed) reflowGridSmoothly(apply);
+                else apply();
+            } catch (err) {
+                warn('Viewed', 'Could not update viewed posts in the grid.', err);
+            } finally {
+                pendingViewedMarks.clear();
+            }
+
+            updatePills();
+            if (filters.viewed) scheduleAutoLoad();
+        };
+
+        const onViewedChange = (link, isSeen) => {
+            if (!link || !isGridActive()) return;
+            pendingViewedMarks.set(link, isSeen);
+            if (viewedFlushQueued) return;
+            viewedFlushQueued = true;
+            requestAnimationFrame(flushViewedMarks);
+        };
+
+        // =========================================================
+        // ROUTING & PERFORMANCE-SCOPED OBSERVER
+        // =========================================================
+        // A post opened as a pop-up keeps the profile grid mounted behind it, so the grid still counts as active.
+        const isGridActive = () => postOverlayOpen || isProfileGridRoute();
+
+        const isGridMounted = () => {
+            const container = document.querySelector(HIDER.SELECTORS.GRID_CONTAINER);
+            return Boolean(container && container.isConnected && container.querySelector(HIDER.SELECTORS.POST_ANCHOR));
+        };
+
+        const isProfileGridRoute = () => {
+            const parts = window.location.pathname.split('/').filter(Boolean);
+
+            // Exactly /username/ (one path segment). Excludes /username/reels/,
+            // /username/tagged/, and /reels/12345/.
+            if (parts.length !== 1) return false;
+            const reservedRoots = ['explore', 'direct', 'stories', 'reels', 'about', 'developer', 'language'];
+            return !reservedRoots.includes(parts[0]);
+        };
+
+        // The pills' own updates (and inserting their holders) must not trigger another scan.
+        const isOwnMutation = (mutation) => {
+            if (!pillBar) return false;
+            const { anchor, lane } = pillBar;
+            if (anchor.contains(mutation.target)) return true;
+            return Array.from(mutation.addedNodes).every(node => node === anchor || node === lane);
+        };
+
+        const connectGridObserver = () => {
+            if (gridObserver) return;
+
+            // Attached to body so it survives React replacing the <main> container on navigation.
+            gridObserver = new MutationObserver((mutations) => {
+                if (mutations.some(m => m.addedNodes.length > 0 && !isOwnMutation(m))) scheduleScan();
+            });
+
+            gridObserver.observe(document.body, { childList: true, subtree: true });
+            log('Observer', 'Grid observer connected.');
+        };
+
+        const disconnectGridObserver = () => {
+            if (!gridObserver) return;
+            gridObserver.disconnect();
+            gridObserver = null;
+            log('Observer', 'Grid observer disconnected.');
+        };
+
+        const restoreRevealedReels = () => {
+            const sessionState = getSessionRevealedSet();
+            document.querySelectorAll(HIDER.SELECTORS.ALL_INJECTED_REELS).forEach(reel => {
+                const id = getReelID(reel.href);
+                const shouldBeRevealed = id && sessionState.has(id);
+                toggleReelState(reel, !shouldBeRevealed, true);
+            });
+        };
+
+        // Opening a post pops it up over the profile (the URL changes, the grid stays). Treating that as
+        // leaving the profile would un-hide everything behind the pop-up and re-hide it on close, so
+        // while the grid is still mounted we keep every filter exactly as it is.
+        const handlePostOverlayRoute = () => {
+            if (!HIDER.FEATURES.KEEP_GRID_UNDER_POST_MODAL || !profilePath) return false;
+
+            const opening = HIDER.ROUTES.POST_PATH.test(window.location.pathname) && isGridMounted();
+            if (opening) {
+                postOverlayOpen = true;
+                cancelAutoLoad();
+                return true;
+            }
+
+            const closing = postOverlayOpen && window.location.pathname === profilePath && isGridMounted();
+            postOverlayOpen = false;
+            if (!closing) return false;
+
+            scheduleAutoLoad();
+            return true;
+        };
+
+        const updateRouteState = () => {
+            const currentUrl = window.location.href;
+            if (currentUrl === lastUrl) return;
+            lastUrl = currentUrl;
+
+            if (handlePostOverlayRoute()) return;
+
+            // Clean reset to avoid holding dead DOM references.
+            disconnectGridObserver();
+            resetAutoLoad();
+
+            if (isProfileGridRoute()) {
+                profilePath = window.location.pathname;
+                setRootFlag('xivProfileGrid', true);
+                ensurePillBar();
+                connectGridObserver();
+
+                // Staggered rescans catch React's asynchronous rendering.
+                scheduleScan();
+                HIDER.TIMING.ROUTE_RESCAN_MS.forEach(ms => setTimeout(scheduleScan, ms));
+                restoreRevealedReels();
+            } else {
+                profilePath = '';
+                setRootFlag('xivProfileGrid', false);
+            }
+
+            updatePills();
+        };
+
+        const initRouteObserver = () => {
+            updateRouteState();
+
+            const originalPush = history.pushState;
+            history.pushState = function (...args) {
+                const result = originalPush.apply(this, args);
+                requestAnimationFrame(updateRouteState);
+                return result;
+            };
+
+            const originalReplace = history.replaceState;
+            history.replaceState = function (...args) {
+                const result = originalReplace.apply(this, args);
+                requestAnimationFrame(updateRouteState);
+                return result;
+            };
+
+            window.addEventListener('popstate', () => requestAnimationFrame(updateRouteState));
+
+            const observeHead = () => {
+                const head = document.querySelector('head');
+                if (!head) {
+                    requestAnimationFrame(observeHead);
+                    return;
+                }
+                let rafId;
+                new MutationObserver(() => {
+                    cancelAnimationFrame(rafId);
+                    rafId = requestAnimationFrame(updateRouteState);
+                }).observe(head, { childList: true, subtree: true, characterData: true });
+            };
+            observeHead();
+
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden) return;
+                // Back on the tab: whatever stalled while it was hidden gets a fresh start.
+                autoLoad.stalls = 0;
+                autoLoad.backgroundNudges = 0;
+                scheduleAutoLoad();
+                clearTimeout(waitNoticeTimer);
+                if (autoLoad.waitingForTab) {
+                    waitNoticeTimer = setTimeout(() => {
+                        autoLoad.waitingForTab = false;
+                        updatePills();
+                    }, HIDER.TIMING.WAIT_NOTICE_LINGER_MS);
+                }
+            });
+
+            // Instagram changes the column count with window width; rescan so the grid follows.
+            window.addEventListener('resize', () => {
+                schedulePillPosition();
+                if (!anyFilterActive()) return;
+                clearTimeout(resizeTimer);
+                resizeTimer = setTimeout(scheduleScan, HIDER.TIMING.RESIZE_DEBOUNCE_MS);
+            }, { passive: true });
+
+            // The pills follow the page while it scrolls, then stay pinned at the top.
+            window.addEventListener('scroll', schedulePillPosition, { passive: true });
+        };
+
+        // =========================================================
+        // REEL COVERS (per-Reel cover and reveal button)
+        // =========================================================
+        const createSVGPath = (className, pathData) => {
+            const path = document.createElementNS(SVG_NS, 'path');
+            path.setAttribute('class', className);
+            path.setAttribute('d', pathData);
+            return path;
+        };
+
+        // One icon holds both states (a "shown" and a "hidden" glyph inside a shared frame).
+        // CSS fades and turns the glyphs according to the surrounding state, so a change is a
+        // morph, not a swap. Size comes from CSS (.xiv-reel-icon).
+        const createStateIcon = (glyphSetName) => {
+            const glyphs = HIDER.GLYPHS[glyphSetName];
+            const svg = document.createElementNS(SVG_NS, 'svg');
+            svg.setAttribute('class', 'xiv-reel-icon');
+            svg.setAttribute('viewBox', '0 0 24 24');
+            svg.setAttribute('width', '18');
+            svg.setAttribute('height', '18');
+            svg.setAttribute('fill', 'none');
+            svg.setAttribute('stroke', 'currentColor');
+            svg.setAttribute('stroke-width', '2');
+            svg.setAttribute('stroke-linecap', 'round');
+            svg.setAttribute('stroke-linejoin', 'round');
+            svg.setAttribute('aria-hidden', 'true');
+
+            svg.append(
+                createSVGPath('xiv-reel-frame', glyphs.FRAME),
+                createSVGPath('xiv-reel-glyph xiv-reel-glyph-shown', glyphs.SHOWN),
+                createSVGPath('xiv-reel-glyph xiv-reel-glyph-hidden', glyphs.HIDDEN)
+            );
+            return svg;
+        };
+
+        const toggleReelState = (reelLink, forceHidden = false, skipSessionUpdate = false) => {
+            const isCurrentlyHidden = reelLink.dataset.xivReelState === 'hidden';
+            const willBeHidden = forceHidden !== null ? forceHidden : !isCurrentlyHidden;
+
+            // The button's icon follows this attribute through CSS.
+            reelLink.dataset.xivReelState = willBeHidden ? 'hidden' : 'revealed';
+
+            if (!skipSessionUpdate) {
+                updateSessionState(getReelID(reelLink.href), !willBeHidden);
+            }
+        };
+
+        const createOverlay = (reelLink) => {
+            reelLink.dataset.xivOverlayInjected = 'true';
+
+            // Tag the grid cell so the Reels toggle can drop it from layout.
+            const cell = findGridCell(reelLink);
+            if (cell) cell.dataset.xivReelCell = 'true';
+
+            const reelID = getReelID(reelLink.href);
+            const sessionState = getSessionRevealedSet();
+            const startRevealed = reelID && sessionState.has(reelID);
+            reelLink.dataset.xivReelState = startRevealed ? 'revealed' : 'hidden';
+
+            // 1. Solid color cover layer
+            const coverLayer = document.createElement('div');
+            coverLayer.className = 'xiv-reel-cover-layer';
+            coverLayer.addEventListener('click', haltEvent);
+
+            // 2. Interactive toggle button
+            const toggleBtn = document.createElement('button');
+            toggleBtn.className = 'xiv-reel-toggle-btn';
+            toggleBtn.type = 'button';
+            toggleBtn.appendChild(createStateIcon('REELS'));
+
+            toggleBtn.addEventListener('click', (e) => {
+                haltEvent(e);
+                toggleReelState(reelLink, null);
+            });
+
+            reelLink.appendChild(coverLayer);
+            reelLink.appendChild(toggleBtn);
+        };
+
+        const scanForReels = () => {
+            if (document.documentElement.dataset.xivProfileGrid !== 'true') return;
+
+            document.querySelectorAll(HIDER.SELECTORS.NEW_REELS).forEach(reel => {
+                try {
+                    createOverlay(reel);
+                } catch (err) {
+                    log('Scan', 'Failed to inject overlay for reel node:', reel, err);
+                }
+            });
+
+            // The grid is located even with every toggle off: toggles flatten it, and the lane is placed right before it.
+            if (anyFilterActive() || !document.querySelector(HIDER.SELECTORS.GRID_CONTAINER)) trySyncGridStructure();
+            if (anyFilterActive()) scheduleAutoLoad();
+
+            attachPillLane();
+            updatePills();
+            schedulePillPosition();
+        };
+
+        // Coalesces bursts of mutations into one scan per frame.
+        const scheduleScan = () => {
+            if (scanQueued) return;
+            scanQueued = true;
+            requestAnimationFrame(() => {
+                scanQueued = false;
+                scanForReels();
+            });
+        };
+
+        // =========================================================
+        // PILL PLACEMENT: rides above the posts, then pins to the top of the screen
+        // =========================================================
+        const getRootFontPx = () => {
+            const computed = parseFloat(getComputedStyle(document.documentElement).fontSize);
+            return Number.isFinite(computed) && computed > 0 ? computed : HIDER.LAYOUT.ROOT_FALLBACK_FONT_PX;
+        };
+
+        // If Instagram shows a fixed bar across the top (narrow windows), the pills pin just below it.
+        const findTopHeaderBottomPx = () => {
+            const maxHeaderHeight = window.innerHeight * HIDER.LIMITS.TOP_BAR_MAX_HEIGHT_RATIO;
+            let lowestBottom = 0;
+
+            for (const el of document.querySelectorAll(HIDER.SELECTORS.TOP_HEADERS)) {
+                if (pillBar && pillBar.anchor.contains(el)) continue;
+
+                const style = getComputedStyle(el);
+                const isPinned = style.position === 'fixed' || style.position === 'sticky';
+                const isShown = style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity) !== 0;
+                if (!isPinned || !isShown) continue;
+
+                const rect = el.getBoundingClientRect();
+                const touchesTop = Math.abs(rect.top) <= 4;
+                const spansTop = rect.width >= window.innerWidth * 0.55 && rect.height > 0 && rect.height <= maxHeaderHeight;
+                if (touchesTop && spansTop && rect.bottom > lowestBottom) lowestBottom = rect.bottom;
+            }
+            return lowestBottom;
+        };
+
+        // Where the posts start: the reserved lane first, then the tab row, then the page itself.
+        const resolvePostsAnchorBox = () => {
+            const candidates = [
+                [pillBar.lane.isConnected ? pillBar.lane : null, 'top'],
+                [document.querySelector(HIDER.SELECTORS.TABLIST), 'bottom'],
+                [document.querySelector(HIDER.SELECTORS.MAIN_CONTAINER), 'top']
+            ];
+
+            for (const [el, edge] of candidates) {
+                if (!el) continue;
+                const rect = el.getBoundingClientRect();
+                if (rect.width > 0) return { left: rect.left, width: rect.width, startY: Math.max(0, rect[edge]) };
+            }
+            return null;
+        };
+
+        // Centers the pills in their lane so the space above and below them is equal, whatever the font size.
+        const getCenteredLaneOffsetPx = (rootFont) => {
+            const laneHeight = pillBar.lane.offsetHeight;
+            const pillHeight = pillBar.row.offsetHeight;
+            if (laneHeight > 0 && pillHeight > 0 && pillHeight < laneHeight) return (laneHeight - pillHeight) / 2;
+            return HIDER.LAYOUT.PILL_LANE_OFFSET_REM * rootFont;
+        };
+
+        const applyPillPositionNow = () => {
+            dockRafId = 0;
+            if (!pillBar || document.documentElement.dataset.xivProfileGrid !== 'true') return;
+
+            const box = resolvePostsAnchorBox();
+            if (!box) return;
+
+            const rootFont = getRootFontPx();
+            const naturalTop = box.startY + getCenteredLaneOffsetPx(rootFont);
+            const stickyTop = findTopHeaderBottomPx() + (HIDER.LAYOUT.STICKY_TOP_MIN_REM * rootFont);
+
+            // The pills follow the lane until the lane would scroll past the sticky line, then hold there.
+            const isDocked = naturalTop <= stickyTop + 1;
+            const top = Math.max(stickyTop, naturalTop);
+
+            const edgePad = HIDER.LAYOUT.VIEWPORT_EDGE_PAD_REM * rootFont;
+            const halfWidth = (pillBar.row.offsetWidth || 0) / 2;
+            const minCenter = halfWidth + edgePad;
+            const maxCenter = Math.max(minCenter, window.innerWidth - halfWidth - edgePad);
+            const center = Math.min(maxCenter, Math.max(minCenter, box.left + (box.width / 2)));
+
+            pillBar.anchor.style.transform = `translate3d(${center.toFixed(2)}px, ${top.toFixed(2)}px, 0)`;
+
+            const dockedValue = String(isDocked);
+            FILTER_NAMES.forEach(name => {
+                const { pill } = pillBar.refs[name];
+                if (pill.dataset.xivDocked !== dockedValue) pill.dataset.xivDocked = dockedValue;
+            });
+        };
+
+        const schedulePillPosition = () => {
+            if (dockRafId) return;
+            dockRafId = requestAnimationFrame(applyPillPositionNow);
+        };
+
+        // =========================================================
+        // FLOATING PILLS
+        // =========================================================
+        // Fades the caption in when its text changes (count went up or down, or the toggle flipped).
+        const swapCaption = (el, text) => {
+            if (el.textContent === text) return;
+            el.textContent = text;
+            if (prefersReducedMotion() || typeof el.animate !== 'function') return;
+            el.animate(
+                [{ opacity: 0, transform: 'translateY(0.2rem)' }, { opacity: 1, transform: 'translateY(0)' }],
+                { duration: HIDER.TIMING.BADGE_POP_MS, easing: HIDER.MOTION.EASE }
+            );
+        };
+
+        // Slots open and close with a width animation (see .xiv-pill-slot in the styles).
+        const setSlotOpen = (slot, open) => {
+            const value = String(open);
+            if (slot.dataset.xivOpen !== value) slot.dataset.xivOpen = value;
+        };
+
+        // The caption under the label always says something ("All shown", "27 hidden"), so the pill has no
+        // empty space. Its width remembers the longest text it has shown, so the pill never changes size
+        // between On and Off and only ever grows when a count gets longer.
+        const updateCaption = (name) => {
+            const refs = pillBar.refs[name];
+            const spec = HIDER.FILTERS[name];
+            const isHiding = filters[name];
+            const hiddenCount = isHiding ? document.querySelectorAll(spec.CELL_SELECTOR).length : 0;
+
+            let text = HIDER.TEXT.CAPTION_SHOWN;
+            if (isHiding) text = hiddenCount > 0 ? HIDER.TEXT.hidden(hiddenCount) : HIDER.TEXT.CAPTION_NONE;
+
+            refs.maxChars = Math.max(refs.maxChars, text.length);
+            refs.caption.style.minWidth = `${refs.maxChars}ch`;
+            swapCaption(refs.caption, text);
+
+            refs.toggle.setAttribute('aria-label', hiddenCount > 0 ? `${spec.ARIA}, ${spec.count(hiddenCount)}` : spec.ARIA);
+        };
+
+        // The pause notice lives on one pill only: the first toggle that is switched on.
+        const getNoticeOwner = () => FILTER_NAMES.find(name => filters[name]) || null;
+
+        const updatePills = () => {
+            if (!pillBar) return;
+            const noticeOwner = getNoticeOwner();
+
+            FILTER_NAMES.forEach(name => {
+                const { pill, toggle, noticeSlot, notice, resume } = pillBar.refs[name];
+                const isHiding = filters[name];
+
+                // "On" means the posts are visible, so the switch and its word are the opposite of hiding.
+                // Icon, knob position and On/Off word all change with these attributes, so state never relies on color alone.
+                pill.dataset.xivOn = String(!isHiding);
+                pill.dataset.xivHiding = String(isHiding);
+                toggle.setAttribute('aria-checked', String(!isHiding));
+
+                updateCaption(name);
+                notice.textContent = autoLoad.paused ? HIDER.TEXT.PAUSED : HIDER.TEXT.WAITING_FOR_TAB;
+                resume.hidden = !autoLoad.paused;
+                setSlotOpen(noticeSlot, (autoLoad.paused || autoLoad.waitingForTab) && name === noticeOwner);
+            });
+        };
+
+        // A collapsible area of a pill: grows from zero width when opened, shrinks when closed.
+        const createSlot = (...children) => {
+            const slot = document.createElement('div');
+            slot.className = 'xiv-pill-slot';
+            slot.dataset.xivOpen = 'false';
+
+            const clip = document.createElement('div');
+            clip.className = 'xiv-pill-slot-clip';
+
+            const body = document.createElement('div');
+            body.className = 'xiv-pill-slot-body';
+            body.append(...children);
+
+            clip.appendChild(body);
+            slot.appendChild(clip);
+            return slot;
+        };
+
+        const createGlassLayers = () => {
+            // Decorative glass depth layers (same stack as the Media Downloader button).
+            const glass = document.createElement('div');
+            glass.className = 'xiv-pill-glass';
+            glass.setAttribute('aria-hidden', 'true');
+            HIDER.PILL_GLASS_LAYERS.forEach(layerName => {
+                const layer = document.createElement('div');
+                layer.className = `xiv-pill-glass-${layerName}`;
+                glass.appendChild(layer);
+            });
+            return glass;
+        };
+
+        // Glass switch: the knob slides while the On/Off words crossfade at opposite ends.
+        const createSwitchTrack = () => {
+            const track = document.createElement('span');
+            track.className = 'xiv-pill-track';
+            track.setAttribute('aria-hidden', 'true');
+
+            const stateOn = document.createElement('span');
+            stateOn.className = 'xiv-pill-state xiv-pill-state-on';
+            stateOn.textContent = HIDER.TEXT.PILL_ON;
+
+            const stateOff = document.createElement('span');
+            stateOff.className = 'xiv-pill-state xiv-pill-state-off';
+            stateOff.textContent = HIDER.TEXT.PILL_OFF;
+
+            const knob = document.createElement('span');
+            knob.className = 'xiv-pill-knob';
+
+            track.append(stateOn, stateOff, knob);
+            return track;
+        };
+
+        const createPill = (name) => {
+            const spec = HIDER.FILTERS[name];
+
+            const pill = document.createElement('div');
+            pill.className = 'xiv-pill';
+            pill.dataset.xivFilter = name;
+            pill.setAttribute('role', 'group');
+            pill.setAttribute('aria-label', spec.GROUP);
+
+            const toggle = document.createElement('button');
+            toggle.type = 'button';
+            toggle.className = 'xiv-pill-switch';
+            toggle.setAttribute('role', 'switch');
+            toggle.setAttribute('aria-label', spec.ARIA);
+            toggle.title = spec.TITLE;
+
+            const icon = document.createElement('span');
+            icon.className = 'xiv-pill-icon';
+            icon.appendChild(createStateIcon(spec.GLYPHS));
+
+            const label = document.createElement('span');
+            label.className = 'xiv-pill-label';
+            label.textContent = spec.LABEL;
+
+            const caption = document.createElement('span');
+            caption.className = 'xiv-pill-caption';
+            caption.textContent = HIDER.TEXT.CAPTION_SHOWN;
+            caption.style.minWidth = `${HIDER.LIMITS.CAPTION_RESERVE_CHARS}ch`;
+
+            // Title and caption stack, like the title and subtitle of a settings row.
+            const textColumn = document.createElement('span');
+            textColumn.className = 'xiv-pill-text';
+            textColumn.append(label, caption);
+
+            toggle.append(icon, textColumn);
+
+            // Pause notice (only when the circuit breaker trips)
+            const notice = document.createElement('span');
+            notice.className = 'xiv-pill-notice';
+            notice.setAttribute('role', 'status');
+            notice.textContent = HIDER.TEXT.PAUSED;
+
+            const resume = document.createElement('button');
+            resume.type = 'button';
+            resume.className = 'xiv-pill-resume';
+            resume.textContent = HIDER.TEXT.RESUME;
+            resume.addEventListener('click', resumeAutoLoad);
+
+            const noticeSlot = createSlot(notice, resume);
+            const track = createSwitchTrack();
+
+            // Order on screen: icon and two-line text on the left, the pause notice when needed, the switch pinned right.
+            pill.append(createGlassLayers(), toggle, noticeSlot, track);
+
+            // Every part of the pill toggles it, except the Resume button.
+            // (Keyboard users still reach the inner switch button, whose click bubbles up to here.)
+            pill.addEventListener('click', (e) => {
+                if (e.target instanceof Element && e.target.closest('.xiv-pill-resume')) return;
+                toggleFilter(name);
+            });
+
+            return { pill, toggle, caption, noticeSlot, notice, resume, maxChars: HIDER.LIMITS.CAPTION_RESERVE_CHARS };
+        };
+
+        const createPillBar = () => {
+            // The pills live in a fixed anchor on <body>, so no Instagram container can clip or offset them.
+            // The anchor's position is computed by schedulePillPosition().
+            const anchor = document.createElement('div');
+            anchor.id = HIDER.IDS.PILL_ANCHOR;
+            anchor.className = HIDER.IDS.PILL_ANCHOR;
+
+            const row = document.createElement('div');
+            row.id = HIDER.IDS.PILL_ROW;
+            row.className = HIDER.IDS.PILL_ROW;
+
+            const refs = {};
+            FILTER_NAMES.forEach(name => {
+                refs[name] = createPill(name);
+                row.appendChild(refs[name].pill);
+            });
+            anchor.appendChild(row);
+
+            // The lane is an empty strip in the page, between the profile info and the posts,
+            // that reserves room for the pills and marks where they start.
+            const lane = document.createElement('div');
+            lane.className = HIDER.IDS.PILL_LANE;
+            lane.setAttribute('aria-hidden', 'true');
+
+            pillBar = { anchor, row, lane, refs };
+            document.body.appendChild(anchor);
+            updatePills();
+        };
+
+        // Puts the lane directly before the post grid, and puts it back if Instagram re-renders the page.
+        const attachPillLane = () => {
+            if (!pillBar) return;
+
+            const { lane } = pillBar;
+            const container = document.querySelector(HIDER.SELECTORS.GRID_CONTAINER);
+            if (!container || !container.parentElement) return;
+            if (lane.nextElementSibling === container) return;
+
+            container.parentElement.insertBefore(lane, container);
+        };
+
+        const ensurePillBar = () => {
+            if (!pillBar) createPillBar();
+            if (pillBar && !pillBar.anchor.isConnected && document.body) document.body.appendChild(pillBar.anchor);
+            attachPillLane();
+            schedulePillPosition();
+        };
+
+        // =========================================================
+        // KEYBOARD SHORTCUTS (Alt + H cover/uncover Reels, Alt + Shift + H/V toggle a pill)
+        // =========================================================
+        const bulkToggleReels = () => {
+            const allReels = document.querySelectorAll(HIDER.SELECTORS.ALL_INJECTED_REELS);
+            if (allReels.length === 0) return;
+
+            let hiddenCount = 0;
+            allReels.forEach(r => { if (r.dataset.xivReelState === 'hidden') hiddenCount++; });
+            const hideAll = hiddenCount < (allReels.length / 2);
+
+            const sessionState = getSessionRevealedSet();
+            allReels.forEach(reel => {
+                toggleReelState(reel, hideAll, true);
+                const id = getReelID(reel.href);
+                if (id) hideAll ? sessionState.delete(id) : sessionState.add(id);
+            });
+            saveSessionRevealedSet(sessionState);
+
+            log('Shortcut', `Bulk toggled ${allReels.length} reels to ${hideAll ? 'hidden' : 'revealed'}.`);
+        };
+
+        const initKeyboardShortcuts = () => {
+            document.addEventListener('keydown', (e) => {
+                if (!e.altKey || e.ctrlKey || e.metaKey) return;
+                if (isTypingTarget(e.target)) return;
+                if (document.documentElement.dataset.xivProfileGrid !== 'true') return;
+
+                const shortcutName = FILTER_NAMES.find(name => HIDER.FILTERS[name].SHORTCUT_CODE === e.code);
+                if (!shortcutName) return;
+
+                if (e.shiftKey) {
+                    e.preventDefault();
+                    toggleFilter(shortcutName);
+                } else if (shortcutName === 'reels') {
+                    e.preventDefault();
+                    bulkToggleReels();
+                }
+            });
+        };
+
+        // =========================================================
+        // STYLING (returned as text; the main style block injects it once)
+        // =========================================================
+        const buildCss = () => {
+            const flattenScope = 'html[data-xiv-profile-grid="true"][data-xiv-flatten="true"]';
+            const reelScope = 'html[data-xiv-profile-grid="true"][data-xiv-remove-reels="true"]';
+            const viewedScope = 'html[data-xiv-profile-grid="true"][data-xiv-hide-viewed="true"]';
+
+            return `
+            /* --- DEFAULT (LIGHT MODE) --- */
+            :root {
+                --xiv-reel-cover-bg: ${HIDER.THEME.LIGHT.COVER_BG};
+                --xiv-reel-btn-bg: ${HIDER.THEME.LIGHT.BTN_BG};
+                --xiv-reel-btn-text: ${HIDER.THEME.LIGHT.BTN_TEXT};
+                --xiv-reel-btn-border: ${HIDER.THEME.LIGHT.BTN_BORDER};
+                --xiv-pill-bg: ${HIDER.THEME.LIGHT.PILL_BG};
+                --xiv-pill-text: ${HIDER.THEME.LIGHT.PILL_TEXT};
+                --xiv-pill-track-bg: ${HIDER.THEME.LIGHT.TRACK_BG};
+                --xiv-pill-track-on-bg: ${HIDER.THEME.LIGHT.TRACK_ON_BG};
+                --xiv-ease: ${HIDER.MOTION.EASE};
+                --xiv-ease-spring: ${HIDER.MOTION.EASE_SPRING};
+                --xiv-dur-s: ${HIDER.MOTION.SHORT};
+                --xiv-dur-m: ${HIDER.MOTION.MEDIUM};
+                --xiv-dur-l: ${HIDER.MOTION.LONG};
+            }
+
+            /* --- OS DARK MODE (Fallback) --- */
+            @media (prefers-color-scheme: dark) {
+                html:not([data-xiv-theme="light"]) {
+                    --xiv-reel-cover-bg: ${HIDER.THEME.DARK.COVER_BG};
+                    --xiv-reel-btn-bg: ${HIDER.THEME.DARK.BTN_BG};
+                    --xiv-reel-btn-text: ${HIDER.THEME.DARK.BTN_TEXT};
+                    --xiv-reel-btn-border: ${HIDER.THEME.DARK.BTN_BORDER};
+                    --xiv-pill-bg: ${HIDER.THEME.DARK.PILL_BG};
+                    --xiv-pill-text: ${HIDER.THEME.DARK.PILL_TEXT};
+                    --xiv-pill-track-bg: ${HIDER.THEME.DARK.TRACK_BG};
+                    --xiv-pill-track-on-bg: ${HIDER.THEME.DARK.TRACK_ON_BG};
+                }
+            }
+
+            /* --- MANUAL DARK MODE --- */
+            html[data-xiv-theme="dark"] {
+                --xiv-reel-cover-bg: ${HIDER.THEME.DARK.COVER_BG} !important;
+                --xiv-reel-btn-bg: ${HIDER.THEME.DARK.BTN_BG} !important;
+                --xiv-reel-btn-text: ${HIDER.THEME.DARK.BTN_TEXT} !important;
+                --xiv-reel-btn-border: ${HIDER.THEME.DARK.BTN_BORDER} !important;
+                --xiv-pill-bg: ${HIDER.THEME.DARK.PILL_BG} !important;
+                --xiv-pill-text: ${HIDER.THEME.DARK.PILL_TEXT} !important;
+                --xiv-pill-track-bg: ${HIDER.THEME.DARK.TRACK_BG} !important;
+                --xiv-pill-track-on-bg: ${HIDER.THEME.DARK.TRACK_ON_BG} !important;
+            }
+
+            /* Scoped using :is() to prevent comma selector leakage */
+            html[data-xiv-profile-grid="true"] :is(${HIDER.SELECTORS.MAIN_CONTAINER}) a:is([href*="/reel/"], [href*="/reels/"]):has(img, video) {
+                position: relative !important;
+                display: block;
+            }
+
+            /* --- SOLID COVER LAYER --- */
+            .xiv-reel-cover-layer {
+                position: absolute;
+                inset: 0;
+                background-color: var(--xiv-reel-cover-bg);
+                z-index: 10;
+                transition: opacity var(--xiv-dur-m) var(--xiv-ease);
+                border-radius: inherit;
+                cursor: default !important;
+            }
+
+            /* --- TOGGLE BUTTON BASE --- */
+            .xiv-reel-toggle-btn {
+                position: absolute;
+                bottom: 0.5rem;
+                left: 0.5rem;
+                z-index: 11;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                width: 2.25rem;
+                height: 2.25rem;
+                background: var(--xiv-reel-btn-bg);
+                color: var(--xiv-reel-btn-text);
+                border: 1px solid var(--xiv-reel-btn-border);
+                backdrop-filter: blur(8px);
+                -webkit-backdrop-filter: blur(8px);
+                border-radius: 50%;
+                cursor: pointer;
+                transition: all var(--xiv-dur-s) var(--xiv-ease);
+                box-shadow: 0 4px 12px rgba(0,0,0,0.25);
+            }
+
+            .xiv-reel-toggle-btn:hover {
+                transform: scale(1.1);
+                filter: brightness(1.2);
+            }
+
+            /* --- STATE: HIDDEN --- */
+            html[data-xiv-profile-grid="true"] a[data-xiv-reel-state="hidden"] .xiv-reel-cover-layer {
+                opacity: 1;
+                pointer-events: auto;
+            }
+
+            html[data-xiv-profile-grid="true"] a[data-xiv-reel-state="hidden"] .xiv-reel-toggle-btn {
+                opacity: 1;
+            }
+
+            /* --- STATE: REVEALED --- */
+            html[data-xiv-profile-grid="true"] a[data-xiv-reel-state="revealed"] .xiv-reel-cover-layer {
+                opacity: 0;
+                pointer-events: none;
+            }
+
+            html[data-xiv-profile-grid="true"] a[data-xiv-reel-state="revealed"] .xiv-reel-toggle-btn {
+                opacity: 0.4;
+            }
+
+            html[data-xiv-profile-grid="true"] a[data-xiv-reel-state="revealed"] .xiv-reel-toggle-btn:hover {
+                opacity: 1;
+            }
+
+            /* Disable completely when off route */
+            html:not([data-xiv-profile-grid="true"]) .xiv-reel-cover-layer,
+            html:not([data-xiv-profile-grid="true"]) .xiv-reel-toggle-btn {
+                display: none !important;
+            }
+
+            /* --- HIDING: flatten rows into one grid so the remaining posts reflow --- */
+            ${flattenScope} [data-xiv-grid-container="true"] {
+                /* Scroll position is corrected by the script (see reflowGridSmoothly), so the browser must not also adjust it */
+                overflow-anchor: none;
+                display: grid !important;
+                grid-template-columns: repeat(var(--xiv-grid-columns, ${HIDER.LAYOUT.GRID_COLUMNS}), minmax(0, 1fr));
+                gap: var(--xiv-grid-row-gap, ${HIDER.LAYOUT.GRID_GAP}) var(--xiv-grid-col-gap, ${HIDER.LAYOUT.GRID_GAP});
+                align-content: start;
+            }
+
+            ${flattenScope} [data-xiv-grid-container="true"] > [data-xiv-grid-row="true"] {
+                display: contents !important;
+            }
+
+            ${flattenScope} [data-xiv-grid-row="true"] > * {
+                margin: 0 !important;
+                width: auto !important;
+                max-width: none !important;
+                min-width: 0;
+            }
+
+            ${reelScope} [data-xiv-reel-cell="true"],
+            ${viewedScope} [data-xiv-viewed-cell="true"] {
+                display: none !important;
+            }
+
+            /* --- REEL ICON: one frame, two glyphs that crossfade with state --- */
+            .xiv-reel-icon {
+                display: block;
+                flex: none;
+                width: 1.125rem;
+                height: 1.125rem;
+                overflow: visible;
+            }
+
+            .xiv-reel-glyph {
+                transform-box: fill-box;
+                transform-origin: center;
+                transition: opacity var(--xiv-dur-s) var(--xiv-ease), transform var(--xiv-dur-m) var(--xiv-ease-spring);
+            }
+
+            .xiv-reel-glyph-hidden {
+                transform: rotate(-90deg) scale(0.5);
+                opacity: 0;
+            }
+
+            /* Pill icons: the "shown" glyph while posts are visible, the "hidden" glyph while they are hidden */
+            .xiv-pill[data-xiv-hiding="true"] .xiv-reel-glyph-shown,
+            html[data-xiv-profile-grid="true"] a[data-xiv-reel-state="revealed"] .xiv-reel-glyph-shown {
+                transform: rotate(90deg) scale(0.5);
+                opacity: 0;
+            }
+
+            .xiv-pill[data-xiv-hiding="true"] .xiv-reel-glyph-hidden,
+            html[data-xiv-profile-grid="true"] a[data-xiv-reel-state="revealed"] .xiv-reel-glyph-hidden {
+                transform: none;
+                opacity: 1;
+            }
+
+            /* --- HIDING: temporary scroll room while every loaded post is hidden --- */
+            ${flattenScope}[data-xiv-runway="true"] [data-xiv-grid-container="true"] {
+                min-height: ${HIDER.LIMITS.RUNWAY_VH}vh;
+            }
+
+            /* --- FLOATING PILL --- */
+            /* Lane: empty strip in the page between the profile info and the posts. The pill rides here
+               while you scroll, then pins to the top of the screen (see applyPillPositionNow). */
+            .xiv-pill-lane {
+                height: ${HIDER.LAYOUT.PILL_LANE_HEIGHT_REM}rem;
+                pointer-events: none;
+            }
+
+            html:not([data-xiv-profile-grid="true"]) .xiv-pill-lane {
+                display: none;
+            }
+
+            /* Anchor: fixed to the screen and moved with a transform; it ignores clicks itself. */
+            .xiv-pill-anchor {
+                position: fixed;
+                top: 0;
+                left: 0;
+                z-index: 999;
+                pointer-events: none;
+                will-change: transform;
+            }
+
+            .xiv-pill {
+                position: relative;
+                pointer-events: auto;
+                cursor: pointer;
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                /* Settings-row layout: icon and label on the left, the switch pinned to the right */
+                justify-content: space-between;
+                gap: 0.25rem 0;
+                max-width: calc(100vw - 1.5rem);
+                padding: 0.25rem 0.5rem;
+                border: 0.0625rem solid transparent;
+                border-radius: 62rem;
+                color: var(--xiv-pill-text);
+
+                /* Before it is pinned: no surface at all, so it reads as part of the page.
+                   Both states list the same effects so every one of them can animate. */
+                background-color: transparent;
+                backdrop-filter: blur(0rem) saturate(100%) brightness(1);
+                -webkit-backdrop-filter: blur(0rem) saturate(100%) brightness(1);
+                box-shadow:
+                    inset 0      0.09rem 0 rgba(255, 255, 255, 0),
+                    inset 0     -0.09rem 0 rgba(255, 255, 255, 0),
+                    inset  0.06rem 0     0 rgba(255, 255, 255, 0),
+                    inset -0.06rem 0     0 rgba(255, 255, 255, 0),
+                    0 0 0 0.03rem           rgba(255, 255, 255, 0),
+                    0 0.4rem  1.25rem       rgba(0, 0, 0, 0),
+                    0 0.15rem 0.4rem        rgba(0, 0, 0, 0);
+                user-select: none;
+                -webkit-user-select: none;
+                font: 600 clamp(0.75rem, 1.3vw, 0.875rem)/1.2 system-ui, -apple-system, 'Segoe UI', sans-serif;
+
+                transition:
+                    background-color var(--xiv-dur-m) var(--xiv-ease),
+                    backdrop-filter var(--xiv-dur-m) var(--xiv-ease),
+                    -webkit-backdrop-filter var(--xiv-dur-m) var(--xiv-ease),
+                    box-shadow var(--xiv-dur-m) var(--xiv-ease),
+                    color var(--xiv-dur-s) var(--xiv-ease);
+            }
+
+            /* Pinned at the top of the screen: the surface turns into liquid glass */
+            .xiv-pill[data-xiv-docked="true"] {
+                background-color: var(--xiv-pill-bg);
+                backdrop-filter: blur(0.5rem) saturate(180%) brightness(1.1);
+                -webkit-backdrop-filter: blur(0.5rem) saturate(180%) brightness(1.1);
+                box-shadow:
+                    inset 0      0.09rem 0 rgba(255, 255, 255, 0.75),
+                    inset 0     -0.09rem 0 rgba(255, 255, 255, 0.06),
+                    inset  0.06rem 0     0 rgba(255, 255, 255, 0.30),
+                    inset -0.06rem 0     0 rgba(255, 255, 255, 0.10),
+                    0 0 0 0.03rem           rgba(255, 255, 255, 0.20),
+                    0 0.4rem  1.25rem       rgba(0, 0, 0, 0.32),
+                    0 0.15rem 0.4rem        rgba(0, 0, 0, 0.20);
+            }
+
+            /* Row: holds both pills side by side, centers them on the posts, and fades them out
+               when you leave a profile page. */
+            .xiv-pill-row {
+                /* Equal-width columns: the shorter pill stretches to match the longer one */
+                display: grid;
+                grid-auto-flow: column;
+                grid-auto-columns: 1fr;
+                align-items: center;
+                gap: ${HIDER.LAYOUT.PILL_ROW_GAP};
+                width: max-content;
+                max-width: calc(100vw - 1.5rem);
+                pointer-events: none;
+                transform: translate3d(-50%, 0, 0);
+                opacity: 1;
+                visibility: visible;
+                transition:
+                    transform var(--xiv-dur-m) var(--xiv-ease),
+                    opacity var(--xiv-dur-m) var(--xiv-ease),
+                    visibility 0s linear 0s;
+            }
+
+            /* On very narrow screens the pills stack instead of overflowing */
+            @media (max-width: 30rem) {
+                .xiv-pill-row {
+                    grid-auto-flow: row;
+                }
+            }
+
+            html:not([data-xiv-profile-grid="true"]) .xiv-pill-row {
+                opacity: 0;
+                visibility: hidden;
+                transform: translate3d(-50%, -0.65rem, 0);
+                transition:
+                    transform var(--xiv-dur-m) var(--xiv-ease),
+                    opacity var(--xiv-dur-m) var(--xiv-ease),
+                    visibility 0s linear var(--xiv-dur-m);
+            }
+
+            /* Clipped container for all glass layers */
+            .xiv-pill-glass {
+                position: absolute;
+                inset: 0;
+                z-index: 0;
+                overflow: hidden;
+                border-radius: inherit;
+                pointer-events: none;
+            }
+
+            /* Gradient border ring */
+            .xiv-pill-glass::before {
+                content: '';
+                position: absolute;
+                inset: 0;
+                border-radius: inherit;
+                padding: 0.06rem;
+                background: linear-gradient(155deg,
+                    rgba(255, 255, 255, 0.72) 0%,
+                    rgba(255, 255, 255, 0.35) 25%,
+                    rgba(255, 255, 255, 0.08) 55%,
+                    rgba(255, 255, 255, 0.22) 100%);
+                -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+                mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+                -webkit-mask-composite: xor;
+                mask-composite: exclude;
+                pointer-events: none;
+                z-index: 5;
+            }
+
+            /* Top glare */
+            .xiv-pill-glass::after {
+                content: '';
+                position: absolute;
+                top: 0;
+                left: 0;
+                right: 0;
+                height: 58%;
+                background: radial-gradient(ellipse 75% 70% at 50% -8%,
+                    rgba(255, 255, 255, 0.58) 0%,
+                    rgba(255, 255, 255, 0.20) 40%,
+                    rgba(255, 255, 255, 0.05) 70%,
+                    transparent 90%);
+                border-radius: inherit;
+                pointer-events: none;
+                z-index: 5;
+            }
+
+            .xiv-pill-glass-lens {
+                position: absolute;
+                inset: 0;
+                border-radius: inherit;
+                background: radial-gradient(ellipse at 72% 56%,
+                    rgba(255, 255, 255, 0.22) 0%,
+                    rgba(255, 255, 255, 0.06) 45%,
+                    rgba(180, 200, 255, 0.04) 80%,
+                    rgba(0, 0, 0, 0) 100%);
+                pointer-events: none;
+                z-index: 1;
+            }
+
+            .xiv-pill-glass-scatter {
+                position: absolute;
+                inset: 0.12rem;
+                border-radius: inherit;
+                background: radial-gradient(ellipse 60% 50% at 38% 40%,
+                    rgba(255, 255, 255, 0.09) 0%, transparent 65%);
+                pointer-events: none;
+                z-index: 2;
+            }
+
+            .xiv-pill-glass-chroma {
+                position: absolute;
+                inset: 0;
+                border-radius: inherit;
+                background: radial-gradient(ellipse 100% 100% at 50% 50%,
+                    transparent 62%,
+                    rgba(80, 200, 255, 0.09) 74%,
+                    rgba(255, 80, 100, 0.07) 84%,
+                    transparent 92%);
+                pointer-events: none;
+                z-index: 3;
+            }
+
+            .xiv-pill-glass-rim {
+                position: absolute;
+                bottom: 0;
+                left: 10%;
+                right: 10%;
+                height: 40%;
+                background: radial-gradient(ellipse 80% 100% at 50% 115%,
+                    rgba(255, 255, 255, 0.26) 0%,
+                    rgba(255, 255, 255, 0.08) 45%,
+                    transparent 70%);
+                pointer-events: none;
+                z-index: 4;
+            }
+
+            /* The glass layers are invisible until the pill is pinned, then fade in as the plain surface fades out */
+            .xiv-pill-glass::before,
+            .xiv-pill-glass::after,
+            .xiv-pill-glass-lens,
+            .xiv-pill-glass-scatter,
+            .xiv-pill-glass-chroma,
+            .xiv-pill-glass-rim {
+                opacity: 0;
+                transition: opacity var(--xiv-dur-m) var(--xiv-ease);
+            }
+
+            .xiv-pill[data-xiv-docked="true"] .xiv-pill-glass::before,
+            .xiv-pill[data-xiv-docked="true"] .xiv-pill-glass::after,
+            .xiv-pill[data-xiv-docked="true"] .xiv-pill-glass-lens,
+            .xiv-pill[data-xiv-docked="true"] .xiv-pill-glass-scatter,
+            .xiv-pill[data-xiv-docked="true"] .xiv-pill-glass-chroma,
+            .xiv-pill[data-xiv-docked="true"] .xiv-pill-glass-rim {
+                opacity: 1;
+            }
+
+            /* Controls sit above all glass layers */
+            .xiv-pill > :is(button, span, div:not(.xiv-pill-glass)) {
+                position: relative;
+                z-index: 6;
+            }
+
+            /* --- MAIN SWITCH BUTTON (no hover effect, keyboard focus only) --- */
+            .xiv-pill-switch,
+            .xiv-pill-resume {
+                display: inline-flex;
+                align-items: center;
+                gap: 0.5rem;
+                min-height: 2.5rem;
+                padding: 0 0.5rem 0 0.75rem;
+                background: transparent;
+                color: inherit;
+                font: inherit;
+                border: 0;
+                border-radius: 62rem;
+                cursor: pointer;
+            }
+
+            .xiv-pill-resume {
+                min-height: 1.75rem;
+                border: 0.0625rem solid currentColor;
+                white-space: nowrap;
+            }
+
+            .xiv-pill-switch:focus-visible,
+            .xiv-pill-resume:focus-visible {
+                outline: 0.125rem solid currentColor;
+                outline-offset: 0.125rem;
+            }
+
+            .xiv-pill-icon {
+                display: inline-flex;
+                filter: drop-shadow(0 0 0.25rem rgba(0, 0, 0, 0.45));
+            }
+
+            .xiv-pill-text {
+                display: flex;
+                flex-direction: column;
+                align-items: flex-start;
+                gap: 0.0625rem;
+                line-height: 1.15;
+                text-align: left;
+            }
+
+            .xiv-pill-label {
+                text-shadow: 0 0 0.25rem rgba(0, 0, 0, 0.45);
+            }
+
+            .xiv-pill-caption {
+                font-size: 0.6875rem;
+                font-weight: 500;
+                white-space: nowrap;
+                font-variant-numeric: tabular-nums;
+                opacity: 0.74;
+                text-shadow: 0 0 0.25rem rgba(0, 0, 0, 0.45);
+            }
+
+            /* --- GLASS SWITCH --- */
+            .xiv-pill-track {
+                position: relative;
+                display: inline-block;
+                flex: none;
+                width: 3.5rem;
+                height: 1.625rem;
+                margin: 0 0.5rem 0 0.75rem;
+                border-radius: 62rem;
+                background-color: var(--xiv-pill-track-bg);
+                /* Recessed groove: dark inner top edge, light inner bottom edge */
+                box-shadow:
+                    inset 0 0.1rem 0.25rem rgba(0, 0, 0, 0.35),
+                    inset 0 -0.06rem 0 rgba(255, 255, 255, 0.28),
+                    0 0 0 0.03rem rgba(255, 255, 255, 0.14);
+                transition: background-color var(--xiv-dur-m) var(--xiv-ease);
+            }
+
+            .xiv-pill[data-xiv-on="true"] .xiv-pill-track {
+                background-color: var(--xiv-pill-track-on-bg);
+            }
+
+            /* Both words always exist; the one for the current state fades in at its end of the track */
+            .xiv-pill-state {
+                position: absolute;
+                top: 50%;
+                font-size: 0.625rem;
+                font-weight: 700;
+                letter-spacing: 0.06em;
+                text-transform: uppercase;
+                text-shadow: 0 0 0.25rem rgba(0, 0, 0, 0.5);
+                pointer-events: none;
+                transition: opacity var(--xiv-dur-s) var(--xiv-ease), transform var(--xiv-dur-m) var(--xiv-ease);
+            }
+
+            .xiv-pill-state-on {
+                left: 0.5rem;
+                opacity: 0;
+                transform: translate(-0.4rem, -50%);
+            }
+
+            .xiv-pill-state-off {
+                right: 0.5rem;
+                opacity: 1;
+                transform: translate(0, -50%);
+            }
+
+            .xiv-pill[data-xiv-on="true"] .xiv-pill-state-on {
+                opacity: 1;
+                transform: translate(0, -50%);
+            }
+
+            .xiv-pill[data-xiv-on="true"] .xiv-pill-state-off {
+                opacity: 0;
+                transform: translate(0.4rem, -50%);
+            }
+
+            .xiv-pill-knob {
+                position: absolute;
+                top: 0.1875rem;
+                left: 0.1875rem;
+                width: 1.25rem;
+                height: 1.25rem;
+                border-radius: 50%;
+                background: radial-gradient(circle at 35% 25%,
+                    rgba(255, 255, 255, 1) 0%,
+                    rgba(255, 255, 255, 0.82) 55%,
+                    rgba(214, 226, 255, 0.72) 100%);
+                box-shadow:
+                    inset 0 0.06rem 0 rgba(255, 255, 255, 0.95),
+                    inset 0 -0.1rem 0.15rem rgba(120, 140, 190, 0.35),
+                    0 0.15rem 0.35rem rgba(0, 0, 0, 0.35),
+                    0 0 0 0.03rem rgba(255, 255, 255, 0.5);
+                transition: transform var(--xiv-dur-m) var(--xiv-ease-spring), filter 0.2s ease;
+            }
+
+            .xiv-pill[data-xiv-on="true"] .xiv-pill-knob {
+                transform: translateX(1.875rem);
+            }
+
+            .xiv-pill-switch:active .xiv-pill-knob {
+                filter: brightness(0.94);
+            }
+
+            /* --- COLLAPSIBLE SLOTS: the pill stretches and shrinks smoothly --- */
+            .xiv-pill-slot {
+                display: grid;
+                grid-template-columns: 0fr;
+                align-items: center;
+                transition: grid-template-columns var(--xiv-dur-l) var(--xiv-ease);
+            }
+
+            .xiv-pill-slot[data-xiv-open="true"] {
+                grid-template-columns: 1fr;
+            }
+
+            .xiv-pill-slot-clip {
+                min-width: 0;
+                overflow: hidden;
+            }
+
+            .xiv-pill-slot-body {
+                display: flex;
+                align-items: center;
+                gap: 0.5rem;
+                padding-left: 0.25rem;
+                white-space: nowrap;
+                opacity: 0;
+                transform: translateX(0.5rem);
+                visibility: hidden;
+                transition: opacity var(--xiv-dur-s) var(--xiv-ease), transform var(--xiv-dur-l) var(--xiv-ease), visibility 0s linear var(--xiv-dur-l);
+            }
+
+            .xiv-pill-slot[data-xiv-open="true"] .xiv-pill-slot-body {
+                opacity: 1;
+                transform: none;
+                visibility: visible;
+                transition: opacity var(--xiv-dur-m) var(--xiv-ease) 0.2s, transform var(--xiv-dur-l) var(--xiv-ease), visibility 0s linear 0s;
+            }
+
+            .xiv-pill-resume[hidden] {
+                display: none;
+            }
+
+            .xiv-pill-notice {
+                font-weight: 500;
+                text-shadow: 0 0 0.25rem rgba(0, 0, 0, 0.45);
+            }
+
+            @media (prefers-reduced-motion: reduce) {
+                .xiv-pill,
+                .xiv-pill-row,
+                .xiv-pill-glass::before,
+                .xiv-pill-glass::after,
+                .xiv-pill-glass-lens,
+                .xiv-pill-glass-scatter,
+                .xiv-pill-glass-chroma,
+                .xiv-pill-glass-rim,
+                .xiv-pill-track,
+                .xiv-pill-knob,
+                .xiv-pill-state,
+                .xiv-pill-slot,
+                .xiv-pill-slot-body,
+                .xiv-reel-glyph,
+                .xiv-reel-cover-layer {
+                    transition: none !important;
+                }
+            }
+            `;
+        };
+
+        // =========================================================
+        // START (each feature starts independently)
+        // =========================================================
+        const safeInit = (name, fn) => {
+            try {
+                fn();
+            } catch (err) {
+                console.error(`[${HIDER.LOG_PREFIX}][${name}] Could not start. The site layout may have changed.`, err);
+            }
+        };
+
+        const init = () => {
+            safeInit('Theme', initThemeObserver);
+            safeInit('Pills', createPillBar);
+            safeInit('Routing', initRouteObserver);
+            safeInit('Shortcuts', initKeyboardShortcuts);
+        };
+
+        return { init, buildCss, markViewedNow, onViewedChange };
+    })();
 
     // =========================================================
     // DOM OBSERVER & APP LIFECYCLE
@@ -1785,7 +3209,6 @@
             Router.init();
             this.bindEvents();
             this.startScanner();
-            Navigator.init();
         },
 
         bindEvents() {
@@ -1817,8 +3240,6 @@
         scanAll() {
             this.scanGrid();
             this.scanActionBar();
-            Navigator.recordKnownItems();
-            Navigator.render();
         },
 
         resetActionBarMarkers() {
@@ -1945,6 +3366,7 @@
     Storage.init().then(() => {
         UI.injectStyles();
         App.start();
+        Hider.init();
     });
 
 })();
