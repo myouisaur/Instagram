@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         [Instagram] Viewed Post Marker
+// @name         [Instagram] Viewed Post Marker & Reel Hider
 // @namespace    https://github.com/myouisaur/Instagram
 // @icon         https://www.instagram.com/favicon.ico
-// @version      9.7
+// @version      9.8
 // @description  Mark Instagram posts as viewed with silent cross-device sync, and hide viewed posts or Reels from profile grids with a tap.
 // @author       Xiv
 // @match        *://*.instagram.com/*
@@ -104,8 +104,10 @@
 
         // --- Routes ---
         ROUTES: {
-            // /p/abc/, /reel/abc/ or /username/p/abc/ (the pop-up version of a post)
-            POST_PATH: /^\/(?:[^/]+\/)?(?:p|reel|reels)\/[^/]+/
+            // Pages Instagram shows as a pop-up over the profile: a post (/p/abc/, /reel/abc/,
+            // /username/p/abc/) or the people lists (/username/followers/, /username/following/,
+            // /username/followers/mutualOnly)
+            POST_PATH: /^\/(?:(?:[^/]+\/)?(?:p|reel|reels)\/[^/]+|[^/]+\/(?:followers|following)(?:\/|$))/
         },
 
         // --- Timing (ms) ---
@@ -162,6 +164,7 @@
             NEW_REELS: ':is(main, div[role="main"]) a:is([href*="/reel/"], [href*="/reels/"]):has(img, video):not([data-xiv-overlay-injected])',
             ALL_INJECTED_REELS: 'a[data-xiv-overlay-injected="true"]',
             POST_LINKS: ':is(main, div[role="main"]) a:is([href*="/p/"], [href*="/reel/"], [href*="/reels/"]):has(img, video)',
+            OPEN_DIALOG: '[role="dialog"][aria-modal="true"]',
             POST_ANCHOR: 'a[href*="/p/"], a[href*="/reel/"], a[href*="/reels/"]',
             GRID_ROW: 'div._ac7v',
             GRID_CONTAINER: '[data-xiv-grid-container="true"]',
@@ -170,6 +173,7 @@
 
         // --- DOM Identifiers ---
         IDS: {
+            DIALOG_OPEN_ATTR: 'xivDialogOpen',
             PILL_ANCHOR: 'xiv-pill-anchor',
             PILL_ROW: 'xiv-pill-row',
             PILL_LANE: 'xiv-pill-lane'
@@ -1936,7 +1940,24 @@
             if (!pillBar) return false;
             const { anchor, lane } = pillBar;
             if (anchor.contains(mutation.target)) return true;
-            return Array.from(mutation.addedNodes).every(node => node === anchor || node === lane);
+            const changed = [...mutation.addedNodes, ...mutation.removedNodes];
+            return changed.every(node => node === anchor || node === lane);
+        };
+
+        // Some pop-ups (followers, following) never change the URL, so the only sign is the dialog itself.
+        // The pills sit above the page, so they step aside while any dialog is open.
+        let dialogSyncQueued = false;
+
+        const syncDialogState = () => {
+            dialogSyncQueued = false;
+            const isOpen = Boolean(document.querySelector(HIDER.SELECTORS.OPEN_DIALOG));
+            setRootFlag(HIDER.IDS.DIALOG_OPEN_ATTR, isOpen);
+        };
+
+        const scheduleDialogSync = () => {
+            if (dialogSyncQueued) return;
+            dialogSyncQueued = true;
+            requestAnimationFrame(syncDialogState);
         };
 
         const connectGridObserver = () => {
@@ -1944,6 +1965,7 @@
 
             // Attached to body so it survives React replacing the <main> container on navigation.
             gridObserver = new MutationObserver((mutations) => {
+                if (mutations.some(m => (m.addedNodes.length > 0 || m.removedNodes.length > 0) && !isOwnMutation(m))) scheduleDialogSync();
                 if (mutations.some(m => m.addedNodes.length > 0 && !isOwnMutation(m))) scheduleScan();
             });
 
@@ -2004,6 +2026,7 @@
                 setRootFlag('xivProfileGrid', true);
                 ensurePillBar();
                 connectGridObserver();
+                scheduleDialogSync();
 
                 // Staggered rescans catch React's asynchronous rendering.
                 scheduleScan();
@@ -2745,6 +2768,11 @@
             }
 
             /* Anchor: fixed to the screen and moved with a transform; it ignores clicks itself. */
+            html[data-xiv-dialog-open="true"] .xiv-pill-anchor {
+                opacity: 0;
+                visibility: hidden;
+            }
+
             .xiv-pill-anchor {
                 position: fixed;
                 top: 0;
@@ -2752,6 +2780,7 @@
                 z-index: 999;
                 pointer-events: none;
                 will-change: transform;
+                transition: opacity 0.2s ease, visibility 0.2s;
             }
 
             .xiv-pill {
@@ -3157,6 +3186,7 @@
             }
 
             @media (prefers-reduced-motion: reduce) {
+                .xiv-pill-anchor,
                 .xiv-pill,
                 .xiv-pill-row,
                 .xiv-pill-glass::before,
