@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         [Instagram] Viewed Post Marker & Reel Hider
+// @name         [Instagram] Viewed Post Marker
 // @namespace    https://github.com/myouisaur/Instagram
 // @icon         https://www.instagram.com/favicon.ico
-// @version      9.8
+// @version      9.9
 // @description  Mark Instagram posts as viewed with silent cross-device sync, and hide viewed posts or Reels from profile grids with a tap.
 // @author       Xiv
 // @match        *://*.instagram.com/*
