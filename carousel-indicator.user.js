@@ -2,7 +2,7 @@
 // @name         [Instagram] Carousel Indicator
 // @namespace    https://github.com/myouisaur/Instagram
 // @icon         https://www.instagram.com/favicon.ico
-// @version      4.5
+// @version      4.6
 // @description  Adds a native mobile-style position badge to multi-image carousels on the web.
 // @author       Xiv
 // @match        *://*.instagram.com/*
@@ -32,7 +32,9 @@
 
         // Layout Constraints
         LAYOUT: {
-            MIN_MEDIA_SIZE: 250
+            MIN_MEDIA_SIZE: 250,
+            MAX_DOT_SIZE: 12,
+            DOT_ROW_TOLERANCE: 2
         },
 
         // Timing
@@ -168,6 +170,22 @@
     };
 
     const Extractor = {
+        // Real pagination dots are small, in-flow, and share one horizontal row.
+        // Other clusters of empty divs (e.g. the tail of a repost bubble) do not.
+        isDotRow(container) {
+            let rowCenter = null;
+            return Array.from(container.children).every(child => {
+                if (window.getComputedStyle(child).position === 'absolute') return false;
+
+                const rect = child.getBoundingClientRect();
+                if (rect.width > CONFIG.LAYOUT.MAX_DOT_SIZE || rect.height > CONFIG.LAYOUT.MAX_DOT_SIZE) return false;
+
+                const center = rect.top + rect.height / 2;
+                if (rowCenter === null) rowCenter = center;
+                return Math.abs(center - rowCenter) <= CONFIG.LAYOUT.DOT_ROW_TOLERANCE;
+            });
+        },
+
         findDotsContainer(root) {
             const divs = root.querySelectorAll('div');
             for (let i = 0; i < divs.length; i++) {
@@ -185,7 +203,7 @@
                     }
                     if (isDots) {
                         const rect = div.getBoundingClientRect();
-                        if (rect.height > 0 && rect.height < 40 && rect.width > 10) return div;
+                        if (rect.height > 0 && rect.height < 40 && rect.width > 10 && this.isDotRow(div)) return div;
                     }
                 }
             }
@@ -194,12 +212,14 @@
 
         getMediaContainer(dotsContainer, root) {
             let current = dotsContainer.parentElement;
-            while (current && current !== root) {
+            while (current) {
                 const rect = current.getBoundingClientRect();
                 if (rect.width > CONFIG.LAYOUT.MIN_MEDIA_SIZE && rect.height > CONFIG.LAYOUT.MIN_MEDIA_SIZE) return current;
+                if (current === root) break;
                 current = current.parentElement;
             }
-            return root;
+            // No media-sized box: never fall back to a small element (avatar, bubble)
+            return null;
         },
 
         getDotState(dotsContainer) {
@@ -359,7 +379,7 @@
             });
 
             dotObserver.observe(dotsContainer, { attributes: true, childList: true, subtree: true, attributeFilter: ['class', 'style'] });
-            log('Initialized carousel instance v4.5');
+            log('Initialized carousel instance v4.6');
         }
     };
 
@@ -464,7 +484,7 @@
                 this.processDOM();
                 this.startObserver();
                 this.setupHooks();
-                log('v4.5 Loaded (URL-Driven Zero Latency)');
+                log('v4.6 Loaded (URL-Driven Zero Latency)');
             });
         }
     };
